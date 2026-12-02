@@ -32,6 +32,7 @@ import java.security.cert.CertificateNotYetValidException;
 import java.security.cert.CertificateParsingException;
 import java.security.cert.X509Certificate;
 import java.util.Collections;
+import java.util.Date;
 import java.util.EnumSet;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -80,12 +81,17 @@ public class CertificateInspector {
 
   /** Hızlı yerel kontrol: sadece validity + extension'lar. Network yok. */
   public CertificateStatusResponse inspect(X509Certificate cert) {
+    return inspect(cert, new Date());
+  }
+
+  /** {@link #inspect(X509Certificate)}, geçerlilik {@code at} anına göre (test dikişi). */
+  CertificateStatusResponse inspect(X509Certificate cert, Date at) {
     if (cert == null) {
       return new CertificateStatusResponse(
           CertificateStatusResponse.Status.UNKNOWN, "Sertifika boş.");
     }
     try {
-      cert.checkValidity();
+      cert.checkValidity(at);
     } catch (CertificateExpiredException e) {
       return new CertificateStatusResponse(
           CertificateStatusResponse.Status.EXPIRED,
@@ -101,7 +107,13 @@ public class CertificateInspector {
 
   public CertificateStatusResponse inspectWithRevocation(
       X509Certificate cert, X509Certificate[] chain) {
-    CertificateStatusResponse local = inspect(cert);
+    return inspectWithRevocation(cert, chain, new Date());
+  }
+
+  /** {@link #inspectWithRevocation(X509Certificate, X509Certificate[])}, {@code at} anına göre. */
+  CertificateStatusResponse inspectWithRevocation(
+      X509Certificate cert, X509Certificate[] chain, Date at) {
+    CertificateStatusResponse local = inspect(cert, at);
     if (local.getStatus() != CertificateStatusResponse.Status.ACTIVE) {
       return local;
     }

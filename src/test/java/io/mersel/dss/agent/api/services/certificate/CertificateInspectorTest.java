@@ -30,6 +30,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.security.cert.X509Certificate;
+import java.util.Date;
+import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -41,8 +43,15 @@ import io.mersel.dss.agent.api.testsupport.PfxTestKey;
 /**
  * {@link CertificateInspector} davranışını Kamu SM RSA test sertifikasıyla + mock {@link
  * RevocationChecker} ile doğrular.
+ *
+ * <p>Geçerlilik kontrolü sertifikanın kendi penceresine göre sabit bir ana yapılır ({@link
+ * #insideValidity}); test fixture'ının süresi dolunca testler takvime bağlı olarak kırılmaz.
  */
 class CertificateInspectorTest {
+
+  private static Date insideValidity(X509Certificate cert) {
+    return new Date(cert.getNotBefore().getTime() + TimeUnit.DAYS.toMillis(1));
+  }
 
   @Test
   void inspectReturnsActiveForFreshKamuSmCert() throws Exception {
@@ -54,8 +63,29 @@ class CertificateInspectorTest {
     RevocationChecker mocked = Mockito.mock(RevocationChecker.class);
     CertificateInspector inspector = new CertificateInspector(mocked);
 
-    CertificateStatusResponse status = inspector.inspect(loaded.certificate);
+    CertificateStatusResponse status =
+        inspector.inspect(loaded.certificate, insideValidity(loaded.certificate));
     assertEquals(CertificateStatusResponse.Status.ACTIVE, status.getStatus());
+  }
+
+  @Test
+  void inspectReturnsExpiredAfterNotAfter() throws Exception {
+    PfxTestKey key = PfxTestKey.KURUM01_RSA2048;
+    assumeTrue(key.isAvailable(), "Skip — PFX yok: " + key.getAbsolutePath());
+
+    PfxLoader.Loaded loaded = PfxLoader.load(key);
+    RevocationChecker mocked = Mockito.mock(RevocationChecker.class);
+    CertificateInspector inspector = new CertificateInspector(mocked);
+
+    Date afterExpiry =
+        new Date(loaded.certificate.getNotAfter().getTime() + TimeUnit.DAYS.toMillis(1));
+    CertificateStatusResponse status =
+        inspector.inspectWithRevocation(
+            loaded.certificate, new X509Certificate[] {loaded.certificate}, afterExpiry);
+
+    assertEquals(CertificateStatusResponse.Status.EXPIRED, status.getStatus());
+    // Süresi dolmuş sertifika için ağ (OCSP/CRL) sorgusu yapılmamalı.
+    Mockito.verifyNoInteractions(mocked);
   }
 
   @Test
@@ -74,7 +104,9 @@ class CertificateInspectorTest {
     CertificateInspector inspector = new CertificateInspector(mocked);
     CertificateStatusResponse status =
         inspector.inspectWithRevocation(
-            loaded.certificate, new X509Certificate[] {loaded.certificate});
+            loaded.certificate,
+            new X509Certificate[] {loaded.certificate},
+            insideValidity(loaded.certificate));
 
     assertEquals(CertificateStatusResponse.Status.UNKNOWN, status.getStatus());
     Mockito.verify(mocked).check(Mockito.eq(loaded.certificate), Mockito.any());
