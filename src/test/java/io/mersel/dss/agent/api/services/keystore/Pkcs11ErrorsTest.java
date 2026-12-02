@@ -27,27 +27,24 @@
 package io.mersel.dss.agent.api.services.keystore;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.io.IOException;
-import java.lang.reflect.Constructor;
 import java.security.UnrecoverableKeyException;
 
 import javax.security.auth.login.FailedLoginException;
 
 import org.junit.jupiter.api.Test;
+import org.xipki.pkcs11.wrapper.PKCS11Exception;
 
 /**
  * {@link Pkcs11Errors} cause zinciri parsing + CKR mapping davranışı.
  *
- * <p>Gerçek {@code sun.security.pkcs11.wrapper.PKCS11Exception} (JDK 1.8 internal) reflection ile
- * inşa edilir; test böylece kullanıcının ekran görüntüsündeki çağrı yığınını birebir taklit eder
- * ({@code IOException → UnrecoverableKeyException → FailedLoginException → PKCS11Exception}). Eğer
- * JDK'ta sınıf bulunamazsa test {@code Assumptions.assumeTrue} ile atlanır.
+ * <p>Agent'ın kullandığı xipki {@link PKCS11Exception} doğrudan inşa edilir ve birkaç katman
+ * sarmalayıcının altına gömülür ({@code IOException → UnrecoverableKeyException →
+ * FailedLoginException → PKCS11Exception}); helper'ın derin cause zincirinde kodu bulması
+ * doğrulanır.
  */
 class Pkcs11ErrorsTest {
-
-  private static final String PKCS11_EXCEPTION_FQN = "sun.security.pkcs11.wrapper.PKCS11Exception";
 
   /** PKCS#11 v2.40 §A "Return Values" — değerler hex olarak spec'te sabittir. */
   private static final long CKR_PIN_INCORRECT = 0xA0L;
@@ -63,7 +60,6 @@ class Pkcs11ErrorsTest {
   @Test
   void extractCkrCode_findsCodeInDeepCauseChain() throws Exception {
     Throwable inner = newPkcs11Exception(CKR_PIN_INCORRECT);
-    assumeTrue(inner != null, "JDK'ta PKCS11Exception yok, test atlandı");
 
     Throwable failed = new FailedLoginException();
     failed.initCause(inner);
@@ -103,7 +99,6 @@ class Pkcs11ErrorsTest {
   @Test
   void classify_pinIncorrect_mapsToStructuredAuthOutcome() throws Exception {
     Throwable wrapped = wrapTypicalChain(CKR_PIN_INCORRECT);
-    assumeTrue(wrapped != null, "JDK'ta PKCS11Exception yok, test atlandı");
 
     Pkcs11Errors.Outcome out = Pkcs11Errors.classify(wrapped);
     assertThat(out.getKind()).isEqualTo(Pkcs11Errors.Kind.PIN_INCORRECT);
@@ -117,7 +112,6 @@ class Pkcs11ErrorsTest {
   @Test
   void classify_pinLocked_setsLockedTrueAndZeroAttempts() throws Exception {
     Throwable wrapped = wrapTypicalChain(CKR_PIN_LOCKED);
-    assumeTrue(wrapped != null, "JDK'ta PKCS11Exception yok, test atlandı");
 
     Pkcs11Errors.Outcome out = Pkcs11Errors.classify(wrapped);
     assertThat(out.getKind()).isEqualTo(Pkcs11Errors.Kind.PIN_LOCKED);
@@ -131,7 +125,6 @@ class Pkcs11ErrorsTest {
   @Test
   void classify_pinExpired_isAuthOutcomeButNotLocked() throws Exception {
     Throwable wrapped = wrapTypicalChain(CKR_PIN_EXPIRED);
-    assumeTrue(wrapped != null, "JDK'ta PKCS11Exception yok, test atlandı");
 
     Pkcs11Errors.Outcome out = Pkcs11Errors.classify(wrapped);
     assertThat(out.getKind()).isEqualTo(Pkcs11Errors.Kind.PIN_EXPIRED);
@@ -143,7 +136,6 @@ class Pkcs11ErrorsTest {
   void classify_pinInvalidFormat_groupsBothCkrCodes() throws Exception {
     Throwable invalid = wrapTypicalChain(CKR_PIN_INVALID);
     Throwable lenRange = wrapTypicalChain(CKR_PIN_LEN_RANGE);
-    assumeTrue(invalid != null, "JDK'ta PKCS11Exception yok, test atlandı");
 
     assertThat(Pkcs11Errors.classify(invalid).getKind())
         .isEqualTo(Pkcs11Errors.Kind.PIN_INVALID_FORMAT);
@@ -154,7 +146,6 @@ class Pkcs11ErrorsTest {
   @Test
   void classify_sessionBusy_mapsToSessionBusy() throws Exception {
     Throwable wrapped = wrapTypicalChain(CKR_USER_ALREADY_LOGGED_IN);
-    assumeTrue(wrapped != null, "JDK'ta PKCS11Exception yok, test atlandı");
 
     assertThat(Pkcs11Errors.classify(wrapped).getKind()).isEqualTo(Pkcs11Errors.Kind.SESSION_BUSY);
   }
@@ -163,7 +154,6 @@ class Pkcs11ErrorsTest {
   void classify_deviceErrors_mapToDeviceRemoved() throws Exception {
     Throwable removed = wrapTypicalChain(CKR_TOKEN_NOT_PRESENT);
     Throwable hwErr = wrapTypicalChain(CKR_DEVICE_ERROR);
-    assumeTrue(removed != null, "JDK'ta PKCS11Exception yok, test atlandı");
 
     assertThat(Pkcs11Errors.classify(removed).getKind())
         .isEqualTo(Pkcs11Errors.Kind.DEVICE_REMOVED);
@@ -174,7 +164,6 @@ class Pkcs11ErrorsTest {
   void classify_unknownPkcs11Code_returnsUnknownButPreservesCkr() throws Exception {
     // Spec dışı CKR_VENDOR_DEFINED gibi nadir durumlar.
     Throwable wrapped = wrapTypicalChain(0x80000050L);
-    assumeTrue(wrapped != null, "JDK'ta PKCS11Exception yok, test atlandı");
 
     Pkcs11Errors.Outcome out = Pkcs11Errors.classify(wrapped);
     assertThat(out.getKind()).isEqualTo(Pkcs11Errors.Kind.UNKNOWN);
@@ -192,14 +181,9 @@ class Pkcs11ErrorsTest {
 
   /* ---------------- helpers ---------------- */
 
-  /**
-   * Tipik SunPKCS11 sarmalaması: IOException ← UnrecoverableKey ← FailedLogin ← PKCS11Exception.
-   */
+  /** Çok katmanlı sarmalama: IOException ← UnrecoverableKey ← FailedLogin ← PKCS11Exception. */
   private static Throwable wrapTypicalChain(long ckrErrorCode) throws Exception {
     Throwable pkcs11Ex = newPkcs11Exception(ckrErrorCode);
-    if (pkcs11Ex == null) {
-      return null;
-    }
     Throwable failed = new FailedLoginException();
     failed.initCause(pkcs11Ex);
     Throwable unrecoverable = new UnrecoverableKeyException();
@@ -207,28 +191,8 @@ class Pkcs11ErrorsTest {
     return new IOException("load failed", unrecoverable);
   }
 
-  /**
-   * JDK 1.8 internal {@code sun.security.pkcs11.wrapper.PKCS11Exception(long)} ctor'unu reflection
-   * ile çağırır. Sınıf bulunamazsa null döner — test {@code Assumptions.assumeTrue} ile atlanır.
-   */
-  private static Throwable newPkcs11Exception(long errorCode) throws Exception {
-    Class<?> cls;
-    try {
-      cls = Class.forName(PKCS11_EXCEPTION_FQN);
-    } catch (ClassNotFoundException notFound) {
-      return null;
-    }
-    Constructor<?> ctor;
-    try {
-      ctor = cls.getDeclaredConstructor(long.class);
-    } catch (NoSuchMethodException nsme) {
-      // JDK içi imza değişmişse: alternatif (long, String) ctor'u dene.
-      ctor = cls.getDeclaredConstructor(long.class, String.class);
-      ctor.setAccessible(true);
-      return (Throwable) ctor.newInstance(errorCode, null);
-    }
-    ctor.setAccessible(true);
-    return (Throwable) ctor.newInstance(errorCode);
+  private static Throwable newPkcs11Exception(long errorCode) {
+    return new PKCS11Exception(errorCode);
   }
 
   /** Reflection ile cause set eder (initCause idempotent değildir → bypass için). */

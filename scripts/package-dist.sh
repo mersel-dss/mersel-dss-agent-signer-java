@@ -138,6 +138,16 @@ fetch_jre() {  # target_id
   (cd "$(dirname "$javabin")/.." && pwd -P)
 }
 
+# ============================ Launcher JVM bayrakları =========================
+# -Djava.ext.dirs=<runtime>/lib/ext : Java 8 varsayılanı gömülü lib/ext'e ek olarak sistem
+# geneli extension dizinlerini de yükler (Windows: C:\Windows\Sun\Java\lib\ext, macOS:
+# /Library/Java/Extensions ve ~/Library/Java/Extensions, Linux: /usr/java/packages/lib/ext).
+# Java 6/7 döneminden kalma e-imza kurulumları buralara eski jar'lar (sunpkcs11.jar, bcprov,
+# xmlsec ...) bırakır; extension classloader uygulama jar'ının ÜSTÜNDE olduğu için bunlar
+# agent'ın kendi kütüphanelerini gölgeleyebilir. Bayrak gömülü JRE'yi bu dizinlerden izole eder.
+# DİKKAT: JDK 9+ bu bayrakla AÇILMAZ ("-Djava.ext.dirs is not supported"); JDK 17 runtime'a
+# geçerken launcher'lardan kaldırılmalı.
+
 write_readme() {  # stage os
   local stage="$1" os="$2" click
   case "$os" in
@@ -207,7 +217,7 @@ build_mac_app() {  # appdir jhome
   cat > "$C/MacOS/launcher" <<EOF
 #!/bin/bash
 DIR="\$(cd "\$(dirname "\$0")/.." && pwd)"
-exec "\$DIR/runtime/bin/java" -Xdock:icon="\$DIR/Resources/app.icns" -Xdock:name="${APP_NAME}" -jar "\$DIR/app/${JAR_IN_BUNDLE}" "\$@"
+exec "\$DIR/runtime/bin/java" -Djava.ext.dirs="\$DIR/runtime/lib/ext" -Xdock:icon="\$DIR/Resources/app.icns" -Xdock:name="${APP_NAME}" -jar "\$DIR/app/${JAR_IN_BUNDLE}" "\$@"
 EOF
   chmod +x "$C/MacOS/launcher"
   cat > "$C/Info.plist" <<EOF
@@ -319,7 +329,7 @@ Section
   InitPluginsDir
   SetOutPath "\$PLUGINSDIR"
   File /r "${payload}/*"
-  ExecWait '"\$PLUGINSDIR\\runtime\\bin\\javaw.exe" -jar "\$PLUGINSDIR\\app\\${JAR_IN_BUNDLE}"'
+  ExecWait '"\$PLUGINSDIR\\runtime\\bin\\javaw.exe" "-Djava.ext.dirs=\$PLUGINSDIR\\runtime\\lib\\ext" -jar "\$PLUGINSDIR\\app\\${JAR_IN_BUNDLE}"'
 SectionEnd
 EOF
 }
@@ -339,7 +349,7 @@ make_windows() {  # stage jhome arch id
     echo "    (makensis yok → tek .exe yerine .zip fallback + .cmd başlatıcı)" >&2
     cat > "$payload/${LAUNCHER_BASE}.cmd" <<EOF
 @echo off
-start "" "%~dp0runtime\\bin\\javaw.exe" -jar "%~dp0app\\${JAR_IN_BUNDLE}" %*
+start "" "%~dp0runtime\\bin\\javaw.exe" "-Djava.ext.dirs=%~dp0runtime\\lib\\ext" -jar "%~dp0app\\${JAR_IN_BUNDLE}" %*
 EOF
     write_readme "$payload" windows; cp LICENSE NOTICE "$payload"/ 2>/dev/null || true
     fallback_zip "$payload" "$id"
@@ -358,7 +368,7 @@ make_linux() {  # stage jhome arch id
   cat > "$ad/AppRun" <<EOF
 #!/bin/sh
 HERE="\$(dirname "\$(readlink -f "\$0")")"
-exec "\$HERE/runtime/bin/java" -jar "\$HERE/app/${JAR_IN_BUNDLE}" "\$@"
+exec "\$HERE/runtime/bin/java" -Djava.ext.dirs="\$HERE/runtime/lib/ext" -jar "\$HERE/app/${JAR_IN_BUNDLE}" "\$@"
 EOF
   chmod +x "$ad/AppRun"
   cat > "$ad/mersel-dss-agent.desktop" <<EOF

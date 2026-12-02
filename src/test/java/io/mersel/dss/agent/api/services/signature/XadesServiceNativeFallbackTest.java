@@ -38,12 +38,14 @@ import java.security.spec.ECField;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import io.mersel.dss.agent.api.services.keystore.IaikPkcs11Signer;
+
 /**
  * Native PKCS#11 imza akışındaki saf-hesaplama yardımcılarının kanıtı:
  *
  * <ul>
- *   <li>{@link XadesService#rsaDigestInfo(byte[], String)} PKCS#1 v1.5 DigestInfo (RFC 8017 §9.2)
- *       prefix'ini her hash algoritması için doğru sırada üretir.
+ *   <li>{@link IaikPkcs11Signer#rsaDigestInfo(byte[], String)} PKCS#1 v1.5 DigestInfo (RFC 8017
+ *       §9.2) prefix'ini her hash algoritması için doğru sırada üretir.
  *   <li>{@link XadesService#estimateKeySizeBits(X509Certificate)} RSA modül bit'i ve EC field bit'i
  *       arasında ayırım yapar; null public key veya bilinmeyen tip için graceful null döner.
  * </ul>
@@ -83,7 +85,7 @@ class XadesServiceNativeFallbackTest {
     byte[] hash = new byte[32];
     for (int i = 0; i < hash.length; i++) hash[i] = (byte) i;
 
-    byte[] di = XadesService.rsaDigestInfo(hash, "SHA-256");
+    byte[] di = IaikPkcs11Signer.rsaDigestInfo(hash, "SHA-256");
     assertThat(di).hasSize(expectedPrefix.length + 32);
     for (int i = 0; i < expectedPrefix.length; i++) {
       assertThat(di[i]).as("prefix byte %d", i).isEqualTo(expectedPrefix[i]);
@@ -120,7 +122,7 @@ class XadesServiceNativeFallbackTest {
     byte[] hash = new byte[48];
     java.util.Arrays.fill(hash, (byte) 0xAA);
 
-    byte[] di = XadesService.rsaDigestInfo(hash, "SHA-384");
+    byte[] di = IaikPkcs11Signer.rsaDigestInfo(hash, "SHA-384");
     assertThat(di).hasSize(expectedPrefix.length + 48);
     for (int i = 0; i < expectedPrefix.length; i++) {
       assertThat(di[i]).as("prefix byte %d", i).isEqualTo(expectedPrefix[i]);
@@ -134,7 +136,7 @@ class XadesServiceNativeFallbackTest {
     // RFC test vector'üyle: SHA-256("abc") = ba7816bf...
     MessageDigest md = MessageDigest.getInstance("SHA-256");
     byte[] hash = md.digest("abc".getBytes("UTF-8"));
-    byte[] di = XadesService.rsaDigestInfo(hash, "SHA-256");
+    byte[] di = IaikPkcs11Signer.rsaDigestInfo(hash, "SHA-256");
     // RFC 8017 §9.2 explicit vector: SHA-256 prefix + hash
     // (Length check + sentinel byte: 0x30 0x31 ... 0x04 0x20 ba 78 ...)
     assertThat(di[0]).isEqualTo((byte) 0x30);
@@ -147,34 +149,11 @@ class XadesServiceNativeFallbackTest {
   @Test
   void rsaDigestInfoRejectsUnsupportedAlgorithm() {
     try {
-      XadesService.rsaDigestInfo(new byte[20], "SHA-1");
+      IaikPkcs11Signer.rsaDigestInfo(new byte[20], "SHA-1");
       org.assertj.core.api.Assertions.fail("SHA-1 desteklenmemeli");
     } catch (IllegalArgumentException expected) {
       assertThat(expected.getMessage()).contains("SHA-1");
     }
-  }
-
-  @Test
-  void requiresNativeRawSignTrueForRawRsaSoftDigest() {
-    // Token yalnız raw CKM_RSA_PKCS desteklerse resolver bu fallbackStrategy'i seçer; xades4j
-    // yolu SunPKCS11 multi-part C_SignUpdate'e düşüp CKR_FUNCTION_NOT_SUPPORTED ile patlayacağı
-    // için proactive olarak IAIK native yoluna yönlendirilmeli.
-    assertThat(XadesService.requiresNativeRawSign("raw-rsa-soft-digest")).isTrue();
-  }
-
-  @Test
-  void requiresNativeRawSignTrueForRawEcdsaSoftDigest() {
-    assertThat(XadesService.requiresNativeRawSign("raw-ecdsa-soft-digest")).isTrue();
-  }
-
-  @Test
-  void requiresNativeRawSignFalseForCombinedAndNullStrategies() {
-    // Combined mekanizmalar (kart digest'i kendi hesaplar) SunPKCS11 yolunda sorunsuz çalışır.
-    assertThat(XadesService.requiresNativeRawSign(null)).isFalse();
-    assertThat(XadesService.requiresNativeRawSign("rsa-sha1-only")).isFalse();
-    assertThat(XadesService.requiresNativeRawSign("ecdsa-sha1-only")).isFalse();
-    assertThat(XadesService.requiresNativeRawSign("iaik-pkcs11-sunpkcs11-bypass")).isFalse();
-    assertThat(XadesService.requiresNativeRawSign("none-available")).isFalse();
   }
 
   @Test

@@ -6,6 +6,55 @@ standardına dayanır; sürüm numaralandırması
 
 ## [Unreleased]
 
+### Fixed
+
+- **AKIS kartlarda ara sıra, zamanla sıklaşan `503 PKCS11_UNAVAILABLE —
+  LoginException (CKR_SESSION_HANDLE_INVALID)`.** Sahada `/xades/sign`
+  ardışık isteklerde düzenli aralıklarla (ör. her 7. istekte) düşüyordu.
+  - **Kök neden:** SunPKCS11 provider'ı her istekte yeniden kuruluyor ve
+    açtığı PKCS#11 oturumlarını kapatmıyordu (SoftHSM ile ölçüldü: XAdES
+    imza başına +1, PIN doğrulama / keystore açılışı başına +2 açık oturum).
+    Oturumlar agent kapanana kadar birikiyor, kartın / sürücünün oturum
+    tablosu dolunca sürücü eski oturumları düşürüyor ve o anda kullanılan
+    oturum `CKR_SESSION_HANDLE_INVALID` veriyordu. Agent ne kadar uzun açık
+    kalırsa hata o kadar sık görülüyordu.
+  - **Çözüm:** Tüm akıllı kart işlemleri (PIN doğrulama, sertifika
+    listeleme, mekanizma / modül probu, XAdES-BES, XAdES karşı imza, PAdES)
+    SunPKCS11'den tamamen çıkarılıp doğrudan PKCS#11'e (IAIK / xipki
+    wrapper) taşındı. Her işlem tek oturum açar → login → iş → logout →
+    oturumu kapatır; açık oturum sayısı her işlemden sonra sıfıra döner.
+  - **Kurtarma:** İşlemler kütüphane başına adil bir kilit altında sıraya
+    alınır. Oturum yine de dışarıdan düşerse (`CKR_SESSION_HANDLE_INVALID`,
+    `CKR_SESSION_CLOSED`, `CKR_USER_NOT_LOGGED_IN`,
+    `CKR_CRYPTOKI_NOT_INITIALIZED`) işlem taze oturumla, son denemede sürücü
+    yeniden başlatılarak otomatik tekrar denenir (toplam 3). PIN hataları
+    tekrar denenmez.
+  - **Yeni hata kodları (503):** `PKCS11_SESSION_LOST` (kurtarma tükendi),
+    `PKCS11_CARD_BUSY` (kart 120 sn içinde serbest kalmadı;
+    `PKCS11_LOCK_TIMEOUT_SECONDS` / `-Dpkcs11.lockTimeoutSeconds`),
+    `PKCS11_SESSION_LIMIT` (`CKR_SESSION_COUNT`).
+  - **Teşhis:** Destek paketi `overview.json` → `pkcs11` açık oturum, oturum
+    kaybı / kurtarma, sürücü reset sayaçlarını ve kilit durumunu taşır.
+- **Eski (JDK 6/7) `sunpkcs11.jar` karışan makinelerde PIN doğrulama
+  `Can't find resource for bundle sun.security.util.Resources, key PKCS11
+  Token [providerName] Password:` ile düşüyordu.** SunPKCS11 artık
+  kullanılmadığı için bu hata sınıfı tamamen ortadan kalktı. Ayrıca gömülü
+  JRE'li launcher'lar (macOS `.app`, Windows `.exe` / `.cmd`, Linux
+  AppImage) `-Djava.ext.dirs=<runtime>/lib/ext` ile başlar; sistem geneli
+  extension dizinlerindeki eski jar'lar (`sunpkcs11.jar`, `bcprov`, ...)
+  agent'a karışmaz.
+
+### Changed
+
+- Fiziksel karttaki tüm XAdES imzaları (BES ve karşı imza) tek yoldan, yerel
+  XAdES iskeleti + kartta ham imza ile üretilir (önceden xades4j + SunPKCS11
+  birincil, IAIK yalnız yedek yoldu). Algoritmalar: RSA → RSA-SHA256, EC →
+  ECDSA-SHA384. Kart ham `CKM_RSA_PKCS` / `CKM_ECDSA`'yı reddederse birleşik
+  mekanizmaya (`CKM_SHA256_RSA_PKCS`, `CKM_ECDSA_SHA384`, ...) geçilir.
+- PAdES kart imzası BC CMS üretecine bağlı bir PKCS#11 imzalayıcıyla atılır;
+  ECDSA `R||S` çıktısı CMS için DER'e çevrilir. Sanal PFX kartı yolu
+  değişmedi.
+
 ## [1.1.8] — 2026-06-10
 
 ### Fixed

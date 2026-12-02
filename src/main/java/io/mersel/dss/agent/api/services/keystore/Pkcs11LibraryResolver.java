@@ -214,8 +214,8 @@ public class Pkcs11LibraryResolver {
 
     // Son şans: OS loader'a bare adıyla teslim et (Linux'ta yaygın).
     // Bu yola "fallback" diyoruz çünkü dosyayı diskte bulduğumuzu garanti
-    // etmiyoruz; SunPKCS11 init aşamasında lib gerçekten yüklenmezse
-    // Pkcs11Session.open() yine hata fırlatır, ama o noktada vendor hint
+    // etmiyoruz; C_Initialize aşamasında lib gerçekten yüklenmezse
+    // IaikPkcs11Signer yine hata fırlatır, ama o noktada vendor hint
     // ile zenginleştirebilmek için bu sonucu yakalamak gerek.
     if (!candidates.isEmpty()) {
       String first = candidates.get(0);

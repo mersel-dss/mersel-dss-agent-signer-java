@@ -29,11 +29,8 @@ package io.mersel.dss.agent.api.services.signature;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.nio.file.Path;
-import java.security.AuthProvider;
 import java.security.MessageDigest;
 import java.security.PrivateKey;
-import java.security.Provider;
-import java.security.Security;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.time.OffsetDateTime;
@@ -45,12 +42,9 @@ import java.time.temporal.ChronoUnit;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
-import java.util.List;
 import java.util.Locale;
-import java.util.OptionalLong;
 import java.util.UUID;
 
-import javax.security.auth.login.LoginException;
 import javax.security.auth.x500.X500Principal;
 import javax.xml.crypto.dom.DOMStructure;
 import javax.xml.crypto.dsig.CanonicalizationMethod;
@@ -74,7 +68,6 @@ import javax.xml.transform.dom.DOMSource;
 import javax.xml.transform.stream.StreamResult;
 
 import org.apache.xml.security.Init;
-import org.apache.xml.security.algorithms.JCEMapper;
 import org.apache.xml.security.signature.ObjectContainer;
 import org.apache.xml.security.transforms.Transforms;
 import org.slf4j.Logger;
@@ -94,23 +87,11 @@ import io.mersel.dss.agent.api.models.SignatureDiagnostics;
 import io.mersel.dss.agent.api.services.certificate.CertificateChainBuilder;
 import io.mersel.dss.agent.api.services.keystore.BouncyCastleSetup;
 import io.mersel.dss.agent.api.services.keystore.IaikPkcs11Signer;
+import io.mersel.dss.agent.api.services.keystore.Pkcs11MechanismProbe;
 import io.mersel.dss.agent.api.services.keystore.Pkcs11Session;
 import io.mersel.dss.agent.api.services.smartcard.SmartCardInfo;
 import io.mersel.dss.agent.api.services.smartcard.SmartCardManager;
 import io.mersel.dss.agent.api.services.smartcard.SmartCardReaderService;
-
-import xades4j.algorithms.EnvelopedSignatureTransform;
-import xades4j.production.BasicSignatureOptions;
-import xades4j.production.DataObjectReference;
-import xades4j.production.SignedDataObjects;
-import xades4j.production.SigningCertificateMode;
-import xades4j.production.XadesBesSigningProfile;
-import xades4j.production.XadesSigner;
-import xades4j.properties.DataObjectDesc;
-import xades4j.providers.impl.KeyStoreKeyingDataProvider.KeyEntryPasswordProvider;
-import xades4j.providers.impl.KeyStoreKeyingDataProvider.KeyStorePasswordProvider;
-import xades4j.providers.impl.KeyStoreKeyingDataProvider.SigningCertSelector;
-import xades4j.providers.impl.PKCS11KeyStoreKeyingDataProvider;
 
 /**
  * XAdES-BES imzalama servisi.
@@ -118,17 +99,20 @@ import xades4j.providers.impl.PKCS11KeyStoreKeyingDataProvider;
  * <p>İki ayrı akış desteklenir:
  *
  * <ul>
- *   <li>{@link #signXmlDocument} — düz XML belgesini XAdES-BES enveloped imzayla imzalar (xades4j
- *       1.7 + PKCS#11 keying provider).
+ *   <li>{@link #signXmlDocument} — düz XML belgesini XAdES-BES enveloped imzayla imzalar.
  *   <li>{@link #signHrXmlCounterSignature} — <em>var olan</em> bir {@code &lt;ds:Signature&gt;}
  *       elementinin {@code SignatureValue}'su üzerine ETSI uyumlu {@code
- *       &lt;xades:CounterSignature&gt;} ekler. javax.xml.crypto.dsig ile PKCS#11 provider üzerinden
- *       imzalanır.
+ *       &lt;xades:CounterSignature&gt;} ekler.
  * </ul>
  *
- * <p>İki akış da test edilebilirlik için {@link Pkcs11Session} parametresi alabilen yardımcılarla
- * beraber gelir; testler {@link Pkcs11Session#wrapForTest} ile software keystore üzerinden bu
- * yardımcıları çağırır.
+ * <p>Akıllı kartta her iki akış da {@link IaikPkcs11Signer} üzerinden çalışır: DOM iskeleti Apache
+ * Santuario ile kurulur, SignedInfo digest'i yazılımda hesaplanır ve kart tek bir {@code C_Sign}
+ * ile imzalar. JDK SunPKCS11 provider'ı / xades4j keying provider'ı kullanılmaz; kartta işlem
+ * sonrası açık PKCS#11 oturumu kalmaz ve oturum kaybında işlem otomatik tekrarlanır ({@link
+ * IaikPkcs11Signer#execute}).
+ *
+ * <p>Sanal PKCS#12 (PFX) kartı yazılım anahtarıyla aynı DOM iskeletini kullanır; testler {@link
+ * Pkcs11Session#wrapForTest} ile software keystore üzerinden counter-signature gövdesini çağırır.
  */
 @Service
 public class XadesService {
@@ -153,6 +137,9 @@ public class XadesService {
 
   /** XAdES 1.3.2 — SignedProperties Reference Type URI. */
   static final String XADES_TYPE_SIGNED_PROPERTIES = "http://uri.etsi.org/01903#SignedProperties";
+
+  /** Tanılama: akıllı kart imzası IAIK PKCS#11 (yazılım digest + tek C_Sign) ile atıldı. */
+  static final String NATIVE_STRATEGY = "iaik-pkcs11";
 
   /**
    * XAdES {@code SigningTime} formatı: {@code 2026-05-20T16:43:15.486+03:00}. Millisaniye 3 hane
@@ -230,26 +217,13 @@ public class XadesService {
     SignatureDiagnostics diag = baseDiagnosticsFor(dto, libraryPath);
     byte[] xmlBytes = readBytes(dto);
     try {
-      return doXadesBesSign(xmlBytes, libraryPath, dto.getCertificateId(), dto.getPin(), diag);
+      return signXadesBesOnCard(xmlBytes, libraryPath, dto.getCertificateId(), dto.getPin(), diag);
     } catch (SignerException known) {
-      // Resolver veya alt katman zaten yapısal exception fırlatmış. SunPKCS11'in bilinen
-      // patolojilerinden biriyse (CKA_ID collision veya CKR_USER_NOT_LOGGED_IN) IAIK PKCS#11
-      // wrapper fallback'ine düş; aksi halde tanılamayı bağlayıp olduğu gibi yeniden fırlat.
-      if (IaikPkcs11Signer.requiresIaikFallback(known)) {
-        logFallbackReason(known, dto);
-        return doXadesBesSignNativeWithDiag(
-            xmlBytes, libraryPath, dto.getCertificateId(), dto.getPin(), diag, known);
-      }
       if (known.getDiagnostics() == null) {
         known.withDiagnostics(diag);
       }
       throw known;
     } catch (Exception e) {
-      if (IaikPkcs11Signer.requiresIaikFallback(e)) {
-        logFallbackReason(e, dto);
-        return doXadesBesSignNativeWithDiag(
-            xmlBytes, libraryPath, dto.getCertificateId(), dto.getPin(), diag, e);
-      }
       String code = classifySignatureFailure(e);
       String rootMsg = CauseChainExtractor.rootMessage(e);
       String msg =
@@ -262,49 +236,20 @@ public class XadesService {
   }
 
   /**
-   * {@link #doXadesBesSignNative} sarmalayıcısı: native akışı denerken native akış da patarsa, hem
-   * orijinal CKA_ID hatasını hem native başarısızlığı tek bir {@code SignatureOperationException}
-   * altında raporlar; bu sayede destek logları kök neden zincirini görür.
+   * Kart üzerinde XAdES-BES: {@link #doXadesBesSignNative} gövdesini kütüphane kilidi + oturum
+   * kaybı kurtarması ({@link IaikPkcs11Signer#execute}) altında çalıştırır. Test dikişi (spy).
    */
-  private byte[] doXadesBesSignNativeWithDiag(
-      byte[] xmlBytes,
-      Path libraryPath,
-      String certIdentifier,
-      String pin,
-      SignatureDiagnostics diag,
-      Throwable xades4jFailure) {
-    // Spesifik SunPKCS11 patolojisini (CKA_ID collision / CKR_USER_NOT_LOGGED_IN) diag'a yansıt;
-    // native yolun nötr uyarısı yalnız "IAIK üzerinden imzalandı" der, neden bağlamı buradan gelir.
-    mergeWarning(
-        diag,
-        "SunPKCS11 P11KeyStore patolojisi tespit edildi ("
-            + describePathology(xades4jFailure)
-            + "); IAIK PKCS#11 wrapper fallback'ine düşüldü.");
-    try {
-      return doXadesBesSignNative(xmlBytes, libraryPath, certIdentifier, pin, diag);
-    } catch (SignerException nativeKnown) {
-      if (nativeKnown.getDiagnostics() == null) {
-        nativeKnown.withDiagnostics(diag);
-      }
-      throw nativeKnown;
-    } catch (Exception nativeFail) {
-      // Native path da çuvalladı — orijinal xades4j hatasını cause olarak suppress et.
-      String code = classifySignatureFailure(nativeFail);
-      String rootMsg = CauseChainExtractor.rootMessage(nativeFail);
-      String msg =
-          "XAdES-BES imzalama başarısız (native fallback de patladı): "
-              + (nativeFail.getMessage() != null
-                  ? nativeFail.getMessage()
-                  : nativeFail.getClass().getSimpleName())
-              + (rootMsg != null && !rootMsg.equals(nativeFail.getMessage())
-                  ? " | root: " + rootMsg
-                  : "");
-      SignatureOperationException sigEx = new SignatureOperationException(code, msg, nativeFail);
-      if (xades4jFailure != null) {
-        sigEx.addSuppressed(xades4jFailure);
-      }
-      throw (SignatureOperationException) sigEx.withDiagnostics(diag);
-    }
+  byte[] signXadesBesOnCard(
+      final byte[] xmlBytes,
+      final Path libraryPath,
+      final String certIdentifier,
+      final String pin,
+      final SignatureDiagnostics diag)
+      throws Exception {
+    return IaikPkcs11Signer.execute(
+        libraryPath,
+        "xades-imza",
+        () -> doXadesBesSignNative(xmlBytes, libraryPath, certIdentifier, pin, diag));
   }
 
   public byte[] signHrXmlCounterSignature(SignDocumentDto dto) {
@@ -347,29 +292,14 @@ public class XadesService {
     SignatureDiagnostics diag = baseDiagnosticsFor(dto, libraryPath);
     byte[] xmlBytes = readBytes(dto);
     try {
-      return signHrCounterSignatureViaSunPkcs11(libraryPath, dto, diag);
+      return signCounterSignatureOnCard(
+          xmlBytes, libraryPath, dto.getCertificateId(), dto.getPin(), diag);
     } catch (SignerException known) {
-      // SunPKCS11 yolu (P11KeyStore engineLoad ya da JSR-105 sign) bilinen bir patolojiyle
-      // patladıysa counter-signature'ı IAIK PKCS#11 wrapper üzerinden (SunPKCS11 bypass) yeniden
-      // dener: CKA_ID collision / CKR_USER_NOT_LOGGED_IN (requiresIaikFallback) ya da raw-only
-      // firmware'in CKR_FUNCTION_NOT_SUPPORTED / "Unsupported parameters" patolojisi
-      // (classifySignatureFailure == ALGORITHM_UNSUPPORTED). Aksi halde tanılamayı bağlayıp
-      // olduğu gibi yeniden fırlat.
-      if (requiresCounterSignatureNativeFallback(known)) {
-        logFallbackReason(known, dto);
-        return doCounterSignatureNativeWithDiag(
-            xmlBytes, libraryPath, dto.getCertificateId(), dto.getPin(), diag, known);
-      }
       if (known.getDiagnostics() == null) {
         known.withDiagnostics(diag);
       }
       throw known;
-    } catch (RuntimeException e) {
-      if (requiresCounterSignatureNativeFallback(e)) {
-        logFallbackReason(e, dto);
-        return doCounterSignatureNativeWithDiag(
-            xmlBytes, libraryPath, dto.getCertificateId(), dto.getPin(), diag, e);
-      }
+    } catch (Exception e) {
       String code = classifySignatureFailure(e);
       String rootMsg = CauseChainExtractor.rootMessage(e);
       String msg =
@@ -382,19 +312,27 @@ public class XadesService {
   }
 
   /**
-   * Counter-signature'ı SunPKCS11 (P11KeyStore + JSR-105) üzerinden üretir: session aç → imzala →
-   * session'ı kapat. Session açılışı ya da imza gövdesi başarısız olursa exception olduğu gibi
-   * yukarı taşınır; {@link #signHrXmlCounterSignature} hatayı sınıflandırıp gerekirse IAIK native
-   * yoluna ({@link #doCounterSignatureNative}) düşer.
-   *
-   * <p>try-with-resources yerine explicit try/finally: {@code close()} hatası imza body'sini
-   * suppress edip yanlış branch'e (fallback değerlendirmesine) düşmesin. close hatası yalnız
-   * log'lanır, orijinal exception (varsa) korunur.
+   * Kart üzerinde counter-signature: {@link #doCounterSignatureNative} gövdesini kütüphane kilidi +
+   * oturum kaybı kurtarması ({@link IaikPkcs11Signer#execute}) altında çalıştırır. Test dikişi
+   * (spy).
    */
+  byte[] signCounterSignatureOnCard(
+      final byte[] xmlBytes,
+      final Path libraryPath,
+      final String certIdentifier,
+      final String pin,
+      final SignatureDiagnostics diag)
+      throws Exception {
+    return IaikPkcs11Signer.execute(
+        libraryPath,
+        "xades-karsi-imza",
+        () -> doCounterSignatureNative(xmlBytes, libraryPath, certIdentifier, pin, diag));
+  }
+
   /**
    * Sanal PKCS#12 (PFX) kartı için counter-signature: yüklenmiş software keystore'u {@link
    * Pkcs11Session#forPkcs12} ile sarmalayıp aynı {@link #signHrWithSession} gövdesini kullanır.
-   * Kart firmware'i olmadığı için SunPKCS11 patolojileri ve native fallback'e gerek yoktur.
+   * Kart firmware'i olmadığı için kart / PKCS#11 kısıtları (raw-only mekanizma vb.) burada yoktur.
    */
   byte[] signHrCounterSignatureViaSoftware(
       io.mersel.dss.agent.api.services.virtualtoken.VirtualToken token,
@@ -423,101 +361,6 @@ public class XadesService {
           log.warn("Pkcs11Session.close() başarısız (PFX counter-sig): {}", closeFail.toString());
         }
       }
-    }
-  }
-
-  byte[] signHrCounterSignatureViaSunPkcs11(
-      Path libraryPath, SignDocumentDto dto, SignatureDiagnostics diag) {
-    Pkcs11Session session = Pkcs11Session.open(libraryPath, dto.getPin(), dto.getTerminalName());
-    RuntimeException bodyFailure = null;
-    try {
-      return signHrWithSession(session, dto, diag);
-    } catch (RuntimeException re) {
-      bodyFailure = re;
-      if (re instanceof SignerException && ((SignerException) re).getDiagnostics() == null) {
-        ((SignerException) re).withDiagnostics(diag);
-      }
-      throw re;
-    } finally {
-      try {
-        session.close();
-      } catch (RuntimeException closeFail) {
-        if (bodyFailure != null) {
-          bodyFailure.addSuppressed(closeFail);
-        } else {
-          log.warn(
-              "Pkcs11Session.close() başarısız oldu (imza body başarılıydı): {}",
-              closeFail.toString());
-        }
-      }
-    }
-  }
-
-  /**
-   * Counter-signature SunPKCS11 yolu başarısız olduğunda IAIK native yoluna düşülmeli mi? BES
-   * akışının iki tetikleyicisini ({@link IaikPkcs11Signer#requiresIaikFallback}: CKA_ID collision /
-   * CKR_USER_NOT_LOGGED_IN) raw-only firmware'in algoritma patolojisiyle birleştirir ({@link
-   * #classifySignatureFailure} == {@code ALGORITHM_UNSUPPORTED} → CKR_FUNCTION_NOT_SUPPORTED,
-   * "Unsupported parameters", CKR_MECHANISM_INVALID, ...). Native yol raw {@code CKM_RSA_PKCS} /
-   * {@code CKM_ECDSA} + yazılım digest kullandığı için bu patolojilerin tamamını by-pass eder.
-   *
-   * <p>Ek tetikleyici — {@code CKR_ATTRIBUTE_SENSITIVE}: BES yolu raw-only EC kartları (AKİS tipik)
-   * resolver ile proaktif olarak native'e yönlendirir ve SunPKCS11 JSR-105 ECDSA yolunu hiç
-   * denemez; counter-signature yolu ({@link #doCounterSignature}) ise bu proaktif yönlendirmeyi
-   * yapmadan doğrudan SunPKCS11 + JSR-105 ile imzalar. AKİS'in sensitive (CKA_SENSITIVE=true,
-   * extractable değil) EC private key'inde SunPKCS11 imza için bir hassas attribute okumaya
-   * kalkıştığında token {@code CKR_ATTRIBUTE_SENSITIVE} ({@code ProviderException} sarılı)
-   * fırlatır. IAIK native yolu yalnız ham {@code C_Sign} çağırıp hiçbir hassas attribute okumadığı
-   * için bu patolojiyi de by-pass eder.
-   */
-  private static boolean requiresCounterSignatureNativeFallback(Throwable t) {
-    return IaikPkcs11Signer.requiresIaikFallback(t)
-        || SignatureOperationException.CODE_ALGORITHM_UNSUPPORTED.equals(
-            classifySignatureFailure(t))
-        || CauseChainExtractor.findContaining(t, "ckr_attribute_sensitive") != null;
-  }
-
-  /**
-   * {@link #doCounterSignatureNative} sarmalayıcısı: native akış da patlarsa hem SunPKCS11
-   * başarısızlığını hem native başarısızlığını tek bir {@code SignatureOperationException} altında
-   * raporlar (destek logları kök neden zincirini görsün). {@link #doXadesBesSignNativeWithDiag} ile
-   * aynı kalıp.
-   */
-  private byte[] doCounterSignatureNativeWithDiag(
-      byte[] xmlBytes,
-      Path libraryPath,
-      String certIdentifier,
-      String pin,
-      SignatureDiagnostics diag,
-      Throwable sunPkcs11Failure) {
-    mergeWarning(
-        diag,
-        "SunPKCS11 counter-signature yolu başarısız ("
-            + CauseChainExtractor.rootMessage(sunPkcs11Failure)
-            + "); IAIK PKCS#11 wrapper fallback'ine düşüldü.");
-    try {
-      return doCounterSignatureNative(xmlBytes, libraryPath, certIdentifier, pin, diag);
-    } catch (SignerException nativeKnown) {
-      if (nativeKnown.getDiagnostics() == null) {
-        nativeKnown.withDiagnostics(diag);
-      }
-      throw nativeKnown;
-    } catch (Exception nativeFail) {
-      String code = classifySignatureFailure(nativeFail);
-      String rootMsg = CauseChainExtractor.rootMessage(nativeFail);
-      String msg =
-          "XAdES CounterSignature başarısız (native fallback de patladı): "
-              + (nativeFail.getMessage() != null
-                  ? nativeFail.getMessage()
-                  : nativeFail.getClass().getSimpleName())
-              + (rootMsg != null && !rootMsg.equals(nativeFail.getMessage())
-                  ? " | root: " + rootMsg
-                  : "");
-      SignatureOperationException sigEx = new SignatureOperationException(code, msg, nativeFail);
-      if (sunPkcs11Failure != null) {
-        sigEx.addSuppressed(sunPkcs11Failure);
-      }
-      throw (SignatureOperationException) sigEx.withDiagnostics(diag);
     }
   }
 
@@ -567,237 +410,16 @@ public class XadesService {
   }
 
   /* ================================================================== */
-  /* XAdES-BES (xades4j) implementation                                  */
-  /* ================================================================== */
-
-  byte[] doXadesBesSign(
-      byte[] xmlBytes,
-      Path libraryPath,
-      String certIdentifier,
-      String pin,
-      SignatureDiagnostics diag)
-      throws Exception {
-    final String pinLocal = pin;
-    final String providerName = "merselXadesSigner-" + UUID.randomUUID().toString().substring(0, 8);
-    // SunPKCS11, "name=X" config satırına "SunPKCS11-" prefix'i ekleyerek JCA'ya kaydeder; aynı
-    // ismi tutarlı şekilde xmlsec'in JCEMapper.providerId alanına vereceğiz (aşağıda).
-    final String jcaProviderName = "SunPKCS11-" + providerName;
-
-    // xades4j'in PKCS11KeyStoreKeyingDataProvider'ı kendi SunPKCS11'ini ayağa kaldırıp keystore
-    // load eder. Kart EC objesi içeriyorsa SunEC'nin "Only named ECParameters supported"
-    // patolojisine düşer (cause: IOException → KeyStoreException → UnexpectedJCAException).
-    // BC'yi pozisyon 1'e kayıt edip SunEC'yi kaldırınca EC parse'ı BC'ye düşer ve sorun çözülür.
-    BouncyCastleSetup.ensureRegistered();
-
-    // Token-present slot tespiti — "çok sürücülü firma" patolojisinin XAdES yolundaki karşılığı.
-    // xades4j'in PKCS11KeyStoreKeyingDataProvider'ı slotId verilmezse SunPKCS11 config'ine "slot"
-    // satırı yazmaz; SunPKCS11 default slotListIndex=0'a düşer. Aladdin VR / Rainbow iKey Virtual
-    // Reader gibi boş sanal okuyucular slot 0'ı kapınca keystore load "PKCS11 not found" ile
-    // patlardı. Gerçek kartın slotID'sini bulup ctor'a Integer slotId olarak veriyoruz; xades4j
-    // bunu config'e "slot = <id>" olarak yazar. terminalName verildiyse (iki gerçek kart) okuyucu
-    // adıyla eşleşen slot tercih edilir. Best-effort: tespit yoksa null → eski davranış.
-    OptionalLong xadesSlotId =
-        IaikPkcs11Signer.findTokenPresentSlotId(libraryPath, diag.getTerminalName());
-    Integer slotIdArg =
-        (xadesSlotId.isPresent() && xadesSlotId.getAsLong() <= Integer.MAX_VALUE)
-            ? Integer.valueOf((int) xadesSlotId.getAsLong())
-            : null;
-
-    PKCS11KeyStoreKeyingDataProvider keyingProvider =
-        new PKCS11KeyStoreKeyingDataProvider(
-            libraryPath.toString(),
-            providerName,
-            slotIdArg,
-            new SigningCertSelectorByIdentifier(certIdentifier),
-            new KeyStorePasswordProvider() {
-              @Override
-              public char[] getPassword() {
-                return pinLocal == null ? new char[0] : pinLocal.toCharArray();
-              }
-            },
-            new KeyEntryPasswordProvider() {
-              @Override
-              public char[] getPassword(String alias, X509Certificate cert) {
-                return pinLocal == null ? new char[0] : pinLocal.toCharArray();
-              }
-            },
-            true);
-
-    // Sertifika public key tipini önceden öğrenmek için chain'i eagerly çekiyoruz. Bu çağrı:
-    //   1. xades4j'in lazy SunPKCS11 init'ini tetikler (sign çağrısından önce JCA'ya kayıt olur)
-    //   2. Cert public key algoritmasını (RSA / EC) görmemizi sağlar — resolver'a doğru keyHint
-    //      verirsek RSA mekanizmaları yerine ECDSA mekanizmalarını seçer. Sahada AKIS / SafeSign
-    //      kartlarında hem RSA hem EC sertifika dağılımı mevcut; default "RSA" varsayımı EC
-    //      kartlarında SIGNATURE_ALGORITHM_UNSUPPORTED'a yol açıyordu.
-    java.util.List<X509Certificate> chain = keyingProvider.getSigningCertificateChain();
-    X509Certificate signingCert = chain.get(0);
-    String keyHint = resolveKeyHint(signingCert);
-
-    // SunPKCS11 explicit AuthProvider.login — KeyStore.load() implicit login'inin yetmediği
-    // patolojinin çaresi.
-    //
-    // Sorun: xades4j PKCS11KeyStoreKeyingDataProvider yalnız KeyStore.load(null, pin) ile PIN
-    // gönderir. SunPKCS11'de bu çağrı KeyStore objesinin açtığı P11Session'da C_Login yapar.
-    // Sonradan Signature.initSign() çağrıldığında P11SessionManager yeni bir session açar; bu
-    // session app-level login state'i devralmazsa (sürücüye göre değişir — AKIS, SafeSign,
-    // bazı Kamu SM kartları bu davranışı gösterir) C_SignInit → CKR_USER_NOT_LOGGED_IN.
-    //
-    // Çözüm: AuthProvider.login() çağrısı SunPKCS11'in P11SessionManager'ına "tüm gelecek
-    // session'lar authenticated kabul edilecek" sinyali verir. login state Provider objesi
-    // Security'den çıkana kadar (close/removeProvider) korunur. Bu çağrı KeyStore.load'un
-    // yaptığından farklı bir scope'ta çalışır.
-    //
-    // Idempotent: SunPKCS11 zaten login ise CKR_USER_ALREADY_LOGGED_IN'i P11SessionManager
-    // içeride yutar, no-op olur. Provider AuthProvider'ı implement etmiyorsa (test ortamında
-    // mock provider gibi) sessizce atla.
-    Provider sunPkcs11 = Security.getProvider(jcaProviderName);
-    if (sunPkcs11 instanceof AuthProvider) {
-      try {
-        io.mersel.dss.agent.api.services.keystore.Pkcs11Session.loginExplicit(
-            (AuthProvider) sunPkcs11, pinLocal == null ? new char[0] : pinLocal.toCharArray());
-        log.debug(
-            "SunPKCS11 AuthProvider.login() explicit çağrıldı (provider={}); app-level login"
-                + " state Signature.initSign() öncesi kuruldu.",
-            jcaProviderName);
-      } catch (LoginException le) {
-        // KeyStore.load implicit login yetmediği halde explicit login de fail ettiyse PIN
-        // bilgisi gerçekten yanlış / kart kilitli / sürücü hata veriyor demektir. Pkcs11Errors
-        // sınıflandırması ile uygun yapısal exception'a dönüştür.
-        throw io.mersel.dss.agent.api.services.keystore.Pkcs11Errors.mapKeyStoreLoadFailure(le);
-      }
-    } else if (sunPkcs11 != null) {
-      log.warn(
-          "Provider '{}' AuthProvider'ı implement etmiyor; explicit login atlandı."
-              + " CKR_USER_NOT_LOGGED_IN ihtimaline karşı dikkatli ol.",
-          jcaProviderName);
-    } else {
-      // Provider Security'de bulunamadı — xades4j lazy init henüz tetiklenmemiş olabilir.
-      // Bu durumda explicit login atlanır; KeyStore.load implicit login'ine güveniriz.
-      log.debug(
-          "Provider '{}' Security registry'de bulunamadı; explicit login atlandı.",
-          jcaProviderName);
-    }
-
-    // Algoritma profili: token'ın CKM_* listesine göre seçilir; default xades4j profili
-    // bazı eski AKIS firmware'lerde "Unsupported parameters" patolojisine yol açar. Resolver
-    // tanılama bağlamına `keyAlgorithm`'i bizim verdiğimiz keyHint'ten yansıtır.
-    SignatureProfileResolver.Resolution resolution =
-        SignatureProfileResolver.resolve(libraryPath, keyHint, diag);
-    if (!resolution.isSuccess()) {
-      // Kart imzalama için uygun mekanizmadan yoksun — direkt kullanıcıya söyle.
-      throw resolution.getError();
-    }
-
-    // Proactive routing: token yalnız raw imzalama mekanizması (CKM_RSA_PKCS / CKM_ECDSA)
-    // destekliyorsa (resolver fallbackStrategy=raw-*-soft-digest), xades4j → SunPKCS11
-    // SHA256withRSA çağrısı kartta multi-part C_SignUpdate'e düşer ve AKIS / SafeSign tipi eski
-    // firmware'lerde CKR_FUNCTION_NOT_SUPPORTED ile patlar ("update() failed"). Bu kartlarda
-    // baştan başarısız olacak xades4j turunu hiç denemeden doğrudan IAIK native yoluna (yazılım
-    // digest + DigestInfo prefix + tek C_Sign) geçiyoruz. Resolver'ın eklediği "raw-only" uyarısı
-    // tanılamada zaten neden bağlamını taşır, bu yüzden ek uyarı koymuyoruz.
-    if (requiresNativeRawSign(diag.getFallbackStrategy())) {
-      log.info(
-          "Token yalnız raw imzalama mekanizması destekliyor (fallbackStrategy={}); SunPKCS11"
-              + " multi-part C_SignUpdate patolojisi (CKR_FUNCTION_NOT_SUPPORTED) atlanıp doğrudan"
-              + " IAIK native imza yoluna geçiliyor (lib={}, certId={}).",
-          diag.getFallbackStrategy(),
-          libraryPath,
-          certIdentifier);
-      return doXadesBesSignNative(xmlBytes, libraryPath, certIdentifier, pin, diag);
-    }
-
-    XadesBesSigningProfile profile = new XadesBesSigningProfile(keyingProvider);
-    profile.withAlgorithmsProviderEx(resolution.getProvider());
-    // Cert public key tipine göre KeyInfo zenginleştirme:
-    //   - RSA cert → xades4j → xmlsec `KeyValue.ctor(Document, PublicKey)` → branch
-    //     `RSAPublicKey instanceof` → `<ds:KeyValue><ds:RSAKeyValue><ds:Modulus/><ds:Exponent/>`
-    //   - EC  cert → branch `ECPublicKey instanceof`  → `<ds:KeyValue><dsig11:ECKeyValue>
-    //     <dsig11:NamedCurve URI="urn:oid:..."/><dsig11:PublicKey>...</dsig11:PublicKey>`
-    //     (XML-DSig 1.1 namespace `http://www.w3.org/2009/xmldsig11#`)
-    //
-    // xades4j default'unda `includePublicKey=false` olduğu için KeyInfo'da yalnız
-    // `<ds:X509Data><ds:X509Certificate>` vardı; TÜBİTAK XAdES uygulama kılavuzu KeyInfo'da
-    // KeyValue blogu da bekler. Server-side kardeş proje
-    // (`mersel-dss-server-signer-java/src/main/java/eu/europa/esig/dss/xades/signature/XAdESSignatureBuilder.java`)
-    // tamamen DSS'e geçtikten sonra aynı branch'i manuel olarak override etti
-    // (`addRSAKeyValue` / `addECKeyValue` metotları); agent xades4j path'inde kalacağı için bu
-    // tek satırlık `includePublicKey(true)` switch'i ile aynı çıktıyı `xmlsec`'in zaten
-    // hazır olan key-type dispatch'inden ücretsiz alıyoruz.
-    //
-    // Sertifika modu `SIGNING_CERTIFICATE`: yalnız imzacı sertifika eklenir (zincir değil);
-    // TÜBİTAK kılavuzuyla uyumlu. `checkKeyUsage(true)` default; `signKeyInfo(false)` default —
-    // KeyInfo imzalamayan e-Fatura standardına uygun.
-    BasicSignatureOptions keyInfoOptions =
-        new BasicSignatureOptions()
-            .includeSigningCertificate(SigningCertificateMode.SIGNING_CERTIFICATE)
-            .includePublicKey(true);
-    profile.withBasicSignatureOptions(keyInfoOptions);
-    XadesSigner signer = profile.newSigner();
-
-    Document document = parseXml(xmlBytes);
-    Element root = document.getDocumentElement();
-
-    DataObjectDesc dataObj =
-        new DataObjectReference("").withTransform(new EnvelopedSignatureTransform());
-    SignedDataObjects dataObjs = new SignedDataObjects().withSignedDataObject(dataObj);
-
-    // PKCS#11 token'ından gelen private key opaque olabilir (CKA_SENSITIVE=true, CKA_MODULUS
-    // / CKA_EC_PARAMS extractable değil). Bu durumda SunPKCS11 P11Key$P11PrivateKey base
-    // class'ını döner; ne RSAPrivateKey ne ECPrivateKey arayüzlerini implement eder.
-    //
-    // xmlsec (xades4j içinden) SignatureBaseRSA / SignatureECDSA ctor'unda
-    //   Signature.getInstance(jcaAlg, JCEMapper.getProviderId())
-    // çağırır. JCEMapper.providerId null ise provider'sız çağrılır → JCA chain BC'yi (pos 1)
-    // seçer → BC'nin RSA/ECDSA Signature SPI'sı `instanceof RSAPrivateKey` /
-    // `instanceof ECPrivateKey` kontrol eder → InvalidKeyException("Supplied key (X) is not
-    // a RSAPrivateKey instance"). Opaque P11Key bu kontrolü geçemez.
-    //
-    // Çözüm: JCEMapper.providerId'i SunPKCS11 provider'ımıza çakarak xmlsec'in
-    // Signature.getInstance(jcaAlg, "SunPKCS11-X") çağrısına dönmesini sağlıyoruz. SunPKCS11'in
-    // kendi RSA/ECDSA Signature implementasyonları P11Key'i doğrudan kabul edip C_Sign'a
-    // yönlendirir (sensitive private key material'ı asla kartı terk etmeden).
-    //
-    // Global static state; multi-thread concurrent imzalamada race olabilir. Agent tek-kullanıcı
-    // desktop senaryosunda eş zamanlı imza akışı pratik değil; yine de class-level monitor
-    // kilidiyle korunuyor (try/finally ile eski değeri geri yüklüyoruz).
-    String previousProviderId;
-    synchronized (XadesService.class) {
-      previousProviderId = JCEMapper.getProviderId();
-      JCEMapper.setProviderId(jcaProviderName);
-    }
-    try {
-      signer.sign(dataObjs, root);
-    } finally {
-      synchronized (XadesService.class) {
-        JCEMapper.setProviderId(previousProviderId);
-      }
-    }
-    // Apache Santuario Base64 wrapping `\r\n` üretir; DOM Transformer `\r`'yi `&#13;` entity'sine
-    // çevirir → çıktı XAdES'inde görsel kirlilik. Tüm imza subtree'lerinde standart 76-char LF
-    // wrap'ine normalize ediyoruz; canonicalization girişi olmayan iki text node (X509Certificate
-    // + SignatureValue) için Base64 decoder zaten whitespace'i yutar, imza geçerliliği etkilenmez.
-    rewrapBase64InSignatureSubtree(document.getDocumentElement());
-    return serialise(document);
-  }
-
-  /* ================================================================== */
-  /* XAdES-BES native PKCS#11 sign path (CKA_ID collision fallback)      */
+  /* XAdES-BES — akıllı kart (IAIK PKCS#11)                              */
   /* ================================================================== */
 
   /**
-   * SunPKCS11 P11KeyStore'u atlayarak doğrudan PKCS#11 spec çağrılarıyla XAdES-BES enveloped imza
-   * üretir. IAIK PKCS#11 Wrapper kod tabanından türetilen {@code org.xipki:ipkcs11wrapper} (server
-   * projesinde HSM akışında kullanılan aynı bağımlılık) JNI bridge'i üzerinden token'a iner.
+   * Akıllı kartta XAdES-BES enveloped imza üretir ({@link IaikPkcs11Signer}, doğrudan PKCS#11). Tek
+   * bir PKCS#11 oturumu açılır, login olunur, imza atılır ve oturum kapatılır.
    *
-   * <p>Bu yol yalnız <b>fallback</b> olarak çağrılır: xades4j path {@code KeyStoreException:
-   * invalid KeyStore state: found N private keys sharing CKA_ID} ile patladığında devreye girer.
-   *
-   * <p>Sahada NES Bulut / Kamu SM dual-key (SIGN0 imzalama + SIGN1 anahtar uzlaşımı) setup'ında
-   * sürücü her iki anahtarı aynı CKA_ID ile yazar; OpenJDK 1.8 {@code P11KeyStore.mapPrivateKeys()}
-   * bu duruma izin vermez ve hiçbir cert seçilemeden hata fırlatır. IAIK wrapper SunPKCS11 JCA
-   * soyutlama katmanını HİÇ kullanmaz; cert'i {@link IaikPkcs11Signer#findSigningKey} ile CKA_LABEL
-   * / X.509 serial / SHA-1 thumbprint match'i üzerinden bulup, aynı CKA_ID'deki birden çok private
-   * key'i {@code CKA_SIGN=TRUE} + {@code CKA_KEY_TYPE} ile ayrıştırır.
+   * <p>Sertifika {@link IaikPkcs11Signer#findSigningKey} ile CKA_LABEL / CKA_ID / X.509 serial /
+   * SHA-1 thumbprint üzerinden bulunur; aynı CKA_ID'yi paylaşan birden çok private key (NES Bulut /
+   * Kamu SM SIGN0 + SIGN1) {@code CKA_SIGN=TRUE} + {@code CKA_KEY_TYPE} ile ayrıştırılır.
    *
    * <p>İmza oluşumu:
    *
@@ -807,15 +429,13 @@ public class XadesService {
    *   <li>{@code SignedInfo.generateDigestValues()} her {@code Reference} için canonical-octet →
    *       digest hesaplar (PrivateKey gerektirmez).
    *   <li>{@code SignedInfo.getCanonicalizedOctetStream()} ile SignedInfo'nun canonical bytes'ı
-   *       yazılım tarafında alınır, SHA-256 (RSA) / SHA-384 (EC) hash edilir.
-   *   <li>RSA için CKM_RSA_PKCS bekleyen <em>DigestInfo (DER)</em> prefix'i öne eklenir; EC için
-   *       ham hash byte'ları aynen verilir.
-   *   <li>{@link IaikPkcs11Signer#sign} → ham PKCS#1 v1.5 (RSA) veya R||S concat (ECDSA) byte'ları
-   *       Base64'lenip {@code <ds:SignatureValue>} text content'ine yerleştirilir.
+   *       alınır ve {@link IaikPkcs11Signer#signData} ile SHA-256 (RSA) / SHA-384 (EC) olarak
+   *       imzalanır: tercihen yazılım digest + {@code CKM_RSA_PKCS} (DigestInfo) / {@code
+   *       CKM_ECDSA}; kart yalnız birleşik mekanizma sunuyorsa {@code CKM_SHA256_RSA_PKCS} / {@code
+   *       CKM_ECDSA_SHA384}. Çok parçalı {@code C_SignUpdate} kullanılmaz.
+   *   <li>Ham PKCS#1 v1.5 (RSA) veya R||S (ECDSA) imza Base64'lenip {@code <ds:SignatureValue>}
+   *       içine yazılır.
    * </ol>
-   *
-   * <p>Tanılama bağlamı: {@code fallbackStrategy=native-pkcs11-dual-key-bypass}, {@code
-   * resolvedPkcs11Mechanism=CKM_RSA_PKCS|CKM_ECDSA}, uyarı satırı eklenir.
    */
   byte[] doXadesBesSignNative(
       byte[] xmlBytes,
@@ -829,6 +449,7 @@ public class XadesService {
 
     try (IaikPkcs11Signer signer =
         IaikPkcs11Signer.open(libraryPath, pin, diag.getTerminalName())) {
+      populateTokenDiagnostics(signer, diag);
       IaikPkcs11Signer.NativeSigningKey nativeKey = signer.findSigningKey(certIdentifier);
       X509Certificate signingCert = nativeKey.getCertificate();
       boolean ec = nativeKey.isEc() || isEcdsa(signingCert);
@@ -837,8 +458,6 @@ public class XadesService {
       String digestUrl = ec ? DIGEST_SHA384 : DigestMethod.SHA256;
       String sigUrl = ec ? SIG_ECDSA_SHA384 : SIG_RSA_SHA256;
       String digestJca = ec ? "SHA-384" : "SHA-256";
-      long pkcs11Mechanism = ec ? IaikPkcs11Signer.CKM_ECDSA : IaikPkcs11Signer.CKM_RSA_PKCS;
-      String mechanismLabel = ec ? "CKM_ECDSA" : "CKM_RSA_PKCS";
 
       diag.setKeyAlgorithm(ec ? "EC" : "RSA");
       try {
@@ -847,16 +466,7 @@ public class XadesService {
         /* tanılama best-effort */
       }
       diag.setAttemptedSignatureAlgorithm(sigUrl);
-      diag.setResolvedJcaSignature(ec ? "RAW-ECDSA-NATIVE" : "RAW-RSA-NATIVE");
-      diag.setResolvedPkcs11Mechanism(mechanismLabel);
-      diag.setFallbackStrategy("iaik-pkcs11-sunpkcs11-bypass");
-      // Nötr not: bu yola hem dual-key/login patolojisi fallback'inden hem de raw-only proactive
-      // routing'den gelinir. Spesifik neden (CKA_ID collision / CKR_USER_NOT_LOGGED_IN ya da
-      // raw-only firmware) çağıran katman tarafından / resolver tarafından diag'a eklenir.
-      mergeWarning(
-          diag,
-          "İmza, SunPKCS11 atlanıp IAIK PKCS#11 wrapper üzerinden (yazılım digest + tek C_Sign)"
-              + " atıldı.");
+      diag.setFallbackStrategy(NATIVE_STRATEGY);
 
       Document document = parseXml(xmlBytes);
       String sigValueId = "Signature-Value-Id-" + UUID.randomUUID();
@@ -866,20 +476,11 @@ public class XadesService {
       // Reference DigestValues hesapla (PrivateKey'siz)
       santSig.getSignedInfo().generateDigestValues();
 
-      // SignedInfo canonical bytes → software digest
+      // SignedInfo canonical bytes → kart imzası (mekanizma seçimi IaikPkcs11Signer#signData'da)
       byte[] siCanonical = santSig.getSignedInfo().getCanonicalizedOctetStream();
-      MessageDigest md = MessageDigest.getInstance(digestJca);
-      byte[] tbsHash = md.digest(siCanonical);
-
-      // Native PKCS#11 imza:
-      //  - RSA: CKM_RSA_PKCS, DigestInfo (RFC 8017 §9.2 EMSA-PKCS1-v1_5 EM Step 2)
-      //  - EC : CKM_ECDSA, ham hash (RFC 4051 §2.2.4, R||S fixed-width)
-      byte[] dataToSign = ec ? tbsHash : rsaDigestInfo(tbsHash, digestJca);
-      byte[] rawSignature = signer.sign(nativeKey, pkcs11Mechanism, dataToSign);
-      if (rawSignature == null || rawSignature.length == 0) {
-        throw new SignatureOperationException(
-            "Native PKCS#11 C_Sign boş imza döndürdü (mech=" + mechanismLabel + ").");
-      }
+      IaikPkcs11Signer.SignatureResult signed = signer.signData(nativeKey, digestJca, siCanonical);
+      recordMechanism(diag, signed);
+      byte[] rawSignature = signed.getSignature();
 
       // <ds:SignatureValue Id="..."> içine inject. Santuario varsayılan olarak SignatureValue
       // elementini SignedInfo'dan sonra append eder; Id'ini de güncelleyelim.
@@ -1018,98 +619,6 @@ public class XadesService {
     }
   }
 
-  /**
-   * EMSA-PKCS1-v1_5 (RFC 8017 §9.2) için DigestInfo (DER) prefix'ini hash byte'larının başına
-   * ekler. CKM_RSA_PKCS ham PKCS#1 v1.5 padding yapar ama DigestInfo encoding'ini bizden bekler.
-   *
-   * <p>Hardcoded prefix'ler PKCS#1 standardından alındı; SHA-256 / SHA-384 / SHA-512 destekli.
-   */
-  static byte[] rsaDigestInfo(byte[] hash, String digestJca) {
-    byte[] prefix;
-    String alg = digestJca == null ? "" : digestJca.toUpperCase(Locale.ROOT);
-    switch (alg) {
-      case "SHA-256":
-        prefix =
-            new byte[] {
-              0x30,
-              0x31,
-              0x30,
-              0x0d,
-              0x06,
-              0x09,
-              0x60,
-              (byte) 0x86,
-              0x48,
-              0x01,
-              0x65,
-              0x03,
-              0x04,
-              0x02,
-              0x01,
-              0x05,
-              0x00,
-              0x04,
-              0x20
-            };
-        break;
-      case "SHA-384":
-        prefix =
-            new byte[] {
-              0x30,
-              0x41,
-              0x30,
-              0x0d,
-              0x06,
-              0x09,
-              0x60,
-              (byte) 0x86,
-              0x48,
-              0x01,
-              0x65,
-              0x03,
-              0x04,
-              0x02,
-              0x02,
-              0x05,
-              0x00,
-              0x04,
-              0x30
-            };
-        break;
-      case "SHA-512":
-        prefix =
-            new byte[] {
-              0x30,
-              0x51,
-              0x30,
-              0x0d,
-              0x06,
-              0x09,
-              0x60,
-              (byte) 0x86,
-              0x48,
-              0x01,
-              0x65,
-              0x03,
-              0x04,
-              0x02,
-              0x03,
-              0x05,
-              0x00,
-              0x04,
-              0x40
-            };
-        break;
-      default:
-        throw new IllegalArgumentException(
-            "Desteklenmeyen RSA DigestInfo algoritması: " + digestJca);
-    }
-    byte[] out = new byte[prefix.length + hash.length];
-    System.arraycopy(prefix, 0, out, 0, prefix.length);
-    System.arraycopy(hash, 0, out, prefix.length, hash.length);
-    return out;
-  }
-
   /** RSA cert'i için modül bit'leri; EC cert için field bit'leri. Tanılama best-effort. */
   static Integer estimateKeySizeBits(X509Certificate cert) {
     java.security.PublicKey pk = cert.getPublicKey();
@@ -1124,61 +633,44 @@ public class XadesService {
   }
 
   /**
-   * Fallback log mesajını cause zincirinde algılanan pattern'a göre kişiselleştirir. CKA_ID
-   * collision ile CKR_USER_NOT_LOGGED_IN farklı kart patolojileri; destek loglarında hangi pattern
-   * tetikledi görmek tanılama için kritik.
+   * Kart açıkken token meta'sını ve mekanizma listesini tanılamaya yansıtır (ek oturum açmadan).
+   * Best-effort: okunamayan alanlar boş kalır.
    */
-  private void logFallbackReason(Throwable cause, SignDocumentDto dto) {
-    String reason = describePathology(cause);
-    log.warn(
-        "xades4j path SunPKCS11 patolojisi ({}) yüzünden başarısız; IAIK PKCS#11 imza yoluna"
-            + " düşülüyor (terminal={}, certId={}).",
-        reason,
-        dto.getTerminalName(),
-        dto.getCertificateId());
+  static void populateTokenDiagnostics(IaikPkcs11Signer card, SignatureDiagnostics diag) {
+    if (card == null || diag == null) {
+      return;
+    }
+    try {
+      IaikPkcs11Signer.TokenDetails td = card.tokenDetails();
+      if (td != null) {
+        diag.setTokenLabel(td.getLabel());
+        diag.setTokenManufacturerId(td.getManufacturerId());
+        diag.setTokenModel(td.getModel());
+        diag.setTokenFirmwareVersion(td.getFirmwareVersion());
+        diag.setTokenHardwareVersion(td.getHardwareVersion());
+        diag.setTokenSerialMasked(Pkcs11MechanismProbe.maskSerial(td.getSerialNumber()));
+      }
+      long[] mechs = card.mechanismList();
+      if (mechs.length > 0) {
+        java.util.List<String> names = new java.util.ArrayList<String>(mechs.length);
+        for (long m : mechs) {
+          names.add(IaikPkcs11Signer.mechanismName(m));
+        }
+        diag.setTokenMechanisms(names);
+      }
+    } catch (RuntimeException ignore) {
+      // Tanılama imzayı asla düşürmemeli.
+    }
   }
 
-  /** Cause zincirinde bilinen SunPKCS11 patolojilerinden hangisinin tetiklendiğini açıklar. */
-  private static String describePathology(Throwable t) {
-    Throwable match =
-        io.mersel.dss.agent.api.exceptions.CauseChainExtractor.walk(
-            t,
-            new java.util.function.Predicate<Throwable>() {
-              @Override
-              public boolean test(Throwable cur) {
-                String msg = cur.getMessage();
-                if (msg == null) {
-                  return false;
-                }
-                String lower = msg.toLowerCase(Locale.ROOT);
-                return lower.contains("ckr_user_not_logged_in")
-                    || lower.contains("ckr_function_not_supported")
-                    || lower.contains("ckr_attribute_sensitive")
-                    || lower.contains("update() failed")
-                    || (lower.contains("invalid keystore state") && lower.contains("cka_id"))
-                    || (lower.contains("private keys sharing") && lower.contains("cka_id"));
-              }
-            });
-    if (match == null) {
-      return "bilinmeyen pattern";
-    }
-    String lower = match.getMessage().toLowerCase(Locale.ROOT);
-    if (lower.contains("ckr_user_not_logged_in")) {
-      return "CKR_USER_NOT_LOGGED_IN (session-scoped login state, AKİS / SafeSign tipik)";
-    }
-    if (lower.contains("ckr_function_not_supported") || lower.contains("update() failed")) {
-      return "CKR_FUNCTION_NOT_SUPPORTED (raw-only firmware, multi-part C_SignUpdate desteklenmiyor)";
-    }
-    if (lower.contains("ckr_attribute_sensitive")) {
-      return "CKR_ATTRIBUTE_SENSITIVE (SunPKCS11 JSR-105 ECDSA hassas attribute okuyor, AKİS EC tipik)";
-    }
-    if (lower.contains("invalid keystore state") && lower.contains("cka_id")) {
-      return "CKA_ID collision (NES Bulut dual-key SIGN0+SIGN1)";
-    }
-    if (lower.contains("private keys sharing") && lower.contains("cka_id")) {
-      return "CKA_ID collision (private keys sharing CKA_ID)";
-    }
-    return "bilinmeyen pattern";
+  /** Kartın fiilen kullandığı mekanizmayı tanılamaya yazar. */
+  private static void recordMechanism(
+      SignatureDiagnostics diag, IaikPkcs11Signer.SignatureResult signed) {
+    diag.setResolvedPkcs11Mechanism(signed.getMechanismName());
+    boolean raw =
+        signed.getMechanism() == IaikPkcs11Signer.CKM_RSA_PKCS
+            || signed.getMechanism() == IaikPkcs11Signer.CKM_ECDSA;
+    diag.setResolvedJcaSignature(raw ? "RAW-SOFT-DIGEST" : "CARD-DIGEST");
   }
 
   /** Mevcut uyarı listesine ekleme yapar (immutable list olduğu için kopya alıp set eder). */
@@ -1194,73 +686,13 @@ public class XadesService {
     diag.setWarnings(next);
   }
 
-  /**
-   * Sertifikanın public key algoritmasına göre {@link SignatureProfileResolver}'a verilecek
-   * keyHint'i seçer: {@code "EC"} veya {@code "RSA"}. Tek otörite kaynağıdır; {@link #isEcdsa} ile
-   * aynı mantık. Frontend "kart EC mı RSA mı?" sorusunu trace JSON'undan görür.
-   */
-  static String resolveKeyHint(X509Certificate cert) {
-    return isEcdsa(cert) ? "EC" : "RSA";
-  }
-
-  /**
-   * Resolver'ın seçtiği {@code fallbackStrategy} token'ın yalnız <em>raw</em> imzalama mekanizması
-   * ({@code CKM_RSA_PKCS} ya da {@code CKM_ECDSA}) desteklediğini — yani digest'in yazılım
-   * tarafında hesaplanıp karta padding'siz / DigestInfo'lu verilmesi gerektiğini — gösteriyorsa
-   * {@code true}.
-   *
-   * <p>Bu kartlarda xades4j → SunPKCS11 yolu {@code SHA256withRSA} çağrısını multi-part {@code
-   * C_SignUpdate}'e çevirir; AKIS / SafeSign tipi firmware'ler {@code C_SignUpdate}'i implemente
-   * etmediği için {@code CKR_FUNCTION_NOT_SUPPORTED} ("update() failed") fırlatır. {@link
-   * #doXadesBesSign} bu durumda doomed xades4j turunu atlayıp doğrudan {@link
-   * #doXadesBesSignNative} (yazılım digest + tek {@code C_Sign}) yoluna yönlendirir.
-   *
-   * <p>Combined mekanizmalar ({@code CKM_SHA256_RSA_PKCS}, {@code CKM_ECDSA_SHA384}, {@code
-   * CKM_SHA1_RSA_PKCS}, ...) kartta digest'i kendisi hesapladığı için SunPKCS11 yolu sorunsuz
-   * çalışır ve bu metot {@code false} döner.
-   */
-  static boolean requiresNativeRawSign(String fallbackStrategy) {
-    return "raw-rsa-soft-digest".equals(fallbackStrategy)
-        || "raw-ecdsa-soft-digest".equals(fallbackStrategy);
-  }
-
-  /** {@link #resolveKeyHint} için boolean adapter. */
+  /** İmzacı sertifikanın public key'i EC mi? (RSA değilse ve algoritma adı "EC" içeriyorsa.) */
   static boolean isEcdsa(X509Certificate cert) {
     if (cert == null || cert.getPublicKey() == null) return false;
     String algo = cert.getPublicKey().getAlgorithm();
     if (algo == null) return false;
     String upper = algo.toUpperCase(Locale.ROOT);
     return upper.contains("EC") && !upper.contains("RSA");
-  }
-
-  /**
-   * X.509 serial number, alias adı veya CN üzerinden xades4j'in sertifika listesinden seçim yapar.
-   */
-  static final class SigningCertSelectorByIdentifier implements SigningCertSelector {
-    private final String identifier;
-
-    SigningCertSelectorByIdentifier(String identifier) {
-      this.identifier = identifier == null ? "" : identifier.trim();
-    }
-
-    @Override
-    public X509Certificate selectCertificate(List<X509Certificate> certs) {
-      if (certs == null || certs.isEmpty()) return null;
-      if (identifier.isEmpty()) return certs.get(0);
-      String norm =
-          identifier.replaceAll("\\s+", "").replaceFirst("^0x", "").toUpperCase(Locale.ROOT);
-      for (X509Certificate cert : certs) {
-        String certSerial = cert.getSerialNumber().toString(16).toUpperCase(Locale.ROOT);
-        if (norm.equalsIgnoreCase(certSerial)) return cert;
-
-        String subject = cert.getSubjectX500Principal().getName();
-        if (subject != null
-            && subject.toUpperCase(Locale.ROOT).contains(identifier.toUpperCase(Locale.ROOT))) {
-          return cert;
-        }
-      }
-      return certs.get(0);
-    }
   }
 
   /* ================================================================== */
@@ -1385,8 +817,8 @@ public class XadesService {
     // `KeyValue(Document, PublicKey)` ctor'una yönlenir; ctor `instanceof RSAPublicKey`
     // (→ <ds:RSAKeyValue>) ve `instanceof ECPublicKey` (→ <dsig11:ECKeyValue>) branch'lerini
     // otomatik kurar (`org.apache.xml.security.keys.content.KeyValue` line 92-115). TÜBİTAK
-    // XAdES uygulama kılavuzu KeyInfo'da KeyValue blogu da bekler; ana xades4j akışıyla
-    // (`doXadesBesSign` → `BasicSignatureOptions.includePublicKey(true)`) parite sağlanır.
+    // XAdES uygulama kılavuzu KeyInfo'da KeyValue blogu da bekler; BES iskeletiyle
+    // (`buildXadesBesSkeleton` → `addKeyInfo(PublicKey)`) parite sağlanır.
     KeyInfoFactory kif = fac.getKeyInfoFactory();
     X509Data x509Data = kif.newX509Data(Collections.<Object>singletonList(signingCert));
     javax.xml.crypto.dsig.keyinfo.KeyValue keyValue = kif.newKeyValue(signingCert.getPublicKey());
@@ -1411,21 +843,17 @@ public class XadesService {
   }
 
   /**
-   * {@link #doCounterSignature}'ın IAIK PKCS#11 wrapper karşılığı: SunPKCS11 P11KeyStore'u (ve
-   * JSR-105 {@code DOMSignContext} PrivateKey imzasını) tamamen atlayıp doğrudan PKCS#11 spec
-   * çağrılarıyla ({@code C_SignInit + C_Sign}) counter-signature üretir.
-   *
-   * <p>Bu yol yalnız <b>fallback</b> olarak çağrılır: SunPKCS11 yolu CKA_ID collision /
-   * CKR_USER_NOT_LOGGED_IN ya da raw-only firmware'in CKR_FUNCTION_NOT_SUPPORTED patolojisiyle
-   * patladığında {@link #signHrXmlCounterSignature} buraya yönlendirir.
+   * {@link #doCounterSignature}'ın akıllı kart karşılığı: JSR-105 {@code DOMSignContext} PrivateKey
+   * imzası yerine {@link IaikPkcs11Signer} ile doğrudan PKCS#11 ({@code C_SignInit + C_Sign})
+   * counter-signature üretir.
    *
    * <p>Üretilen XAdES-BES counter-signature {@link #doCounterSignature} ile <b>bire bir aynı
    * yapısaldır</b>: SignedInfo c14n = inclusive-with-comments; iki Reference (kendi
    * SignedProperties — transform yok, Type=SignedProperties; karşı imzalanan SignatureValue —
    * inclusive-with-comments c14n transform, Type=CountersignedSignature); KeyInfo = X509Data +
    * KeyValue; Object/QualifyingProperties/SignedProperties (SigningTime + SigningCertificate). Tek
-   * fark imza üretiminin SunPKCS11 yerine {@link IaikPkcs11Signer} üzerinden yazılım digest +
-   * DigestInfo prefix (RSA) / ham hash (EC) + tek {@code C_Sign} ile yapılmasıdır.
+   * fark imzanın {@link IaikPkcs11Signer#signData} (yazılım digest + tek {@code C_Sign}) ile
+   * atılmasıdır.
    */
   byte[] doCounterSignatureNative(
       byte[] xmlBytes,
@@ -1439,6 +867,7 @@ public class XadesService {
 
     try (IaikPkcs11Signer signer =
         IaikPkcs11Signer.open(libraryPath, pin, diag.getTerminalName())) {
+      populateTokenDiagnostics(signer, diag);
       IaikPkcs11Signer.NativeSigningKey nativeKey = signer.findSigningKey(certIdentifier);
       X509Certificate signingCert = nativeKey.getCertificate();
       boolean ec = nativeKey.isEc() || isEcdsa(signingCert);
@@ -1446,8 +875,6 @@ public class XadesService {
       String digestUrl = ec ? DIGEST_SHA384 : DigestMethod.SHA256;
       String sigUrl = ec ? SIG_ECDSA_SHA384 : SIG_RSA_SHA256;
       String digestJca = ec ? "SHA-384" : "SHA-256";
-      long pkcs11Mechanism = ec ? IaikPkcs11Signer.CKM_ECDSA : IaikPkcs11Signer.CKM_RSA_PKCS;
-      String mechanismLabel = ec ? "CKM_ECDSA" : "CKM_RSA_PKCS";
 
       diag.setKeyAlgorithm(ec ? "EC" : "RSA");
       try {
@@ -1456,13 +883,7 @@ public class XadesService {
         /* tanılama best-effort */
       }
       diag.setAttemptedSignatureAlgorithm(sigUrl);
-      diag.setResolvedJcaSignature(ec ? "RAW-ECDSA-NATIVE" : "RAW-RSA-NATIVE");
-      diag.setResolvedPkcs11Mechanism(mechanismLabel);
-      diag.setFallbackStrategy("iaik-pkcs11-sunpkcs11-bypass");
-      mergeWarning(
-          diag,
-          "İmza, SunPKCS11 atlanıp IAIK PKCS#11 wrapper üzerinden (yazılım digest + tek C_Sign)"
-              + " atıldı.");
+      diag.setFallbackStrategy(NATIVE_STRATEGY);
 
       Document doc = parseXml(xmlBytes);
 
@@ -1535,16 +956,11 @@ public class XadesService {
       // Reference DigestValue'ları hesapla (PrivateKey'siz).
       santSig.getSignedInfo().generateDigestValues();
 
-      // SignedInfo canonical bytes → software digest → native PKCS#11 imza.
+      // SignedInfo canonical bytes → kart imzası (mekanizma seçimi IaikPkcs11Signer#signData'da)
       byte[] siCanonical = santSig.getSignedInfo().getCanonicalizedOctetStream();
-      MessageDigest md = MessageDigest.getInstance(digestJca);
-      byte[] tbsHash = md.digest(siCanonical);
-      byte[] dataToSign = ec ? tbsHash : rsaDigestInfo(tbsHash, digestJca);
-      byte[] rawSignature = signer.sign(nativeKey, pkcs11Mechanism, dataToSign);
-      if (rawSignature == null || rawSignature.length == 0) {
-        throw new SignatureOperationException(
-            "Native PKCS#11 C_Sign boş imza döndürdü (mech=" + mechanismLabel + ").");
-      }
+      IaikPkcs11Signer.SignatureResult signed = signer.signData(nativeKey, digestJca, siCanonical);
+      recordMechanism(diag, signed);
+      byte[] rawSignature = signed.getSignature();
 
       NodeList svList = santSig.getElement().getElementsByTagNameNS(DS_NS, "SignatureValue");
       if (svList.getLength() == 0) {

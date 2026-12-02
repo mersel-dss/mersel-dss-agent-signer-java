@@ -30,36 +30,40 @@ import java.util.IdentityHashMap;
 import java.util.Locale;
 import java.util.Map;
 
+import org.xipki.pkcs11.wrapper.PKCS11Constants;
+
 import io.mersel.dss.agent.api.exceptions.Pkcs11AuthException;
 import io.mersel.dss.agent.api.exceptions.Pkcs11LibraryException;
 
 /**
- * SunPKCS11'in fırlattığı sarmalanmış {@link java.io.IOException}'lar içinden orijinal {@code
- * sun.security.pkcs11.wrapper.PKCS11Exception}'ı bulup PKCS#11 v2.40 §A "Return Values"
- * tablosundaki {@code CKR_xxx} sembolik koduna dönüştüren yardımcı.
+ * PKCS#11 hatalarını cause zincirinden bulup PKCS#11 v2.40 §A "Return Values" tablosundaki {@code
+ * CKR_xxx} sembolik koduna ve oradan yapısal agent exception'larına dönüştüren yardımcı.
  *
- * <p>Tipik sarmalama (JDK 1.8'de {@code KeyStore.PKCS11.load()} → {@code C_Login} yolu):
+ * <p>Tanınan PKCS#11 exception tipleri:
  *
- * <pre>
- * IOException("load failed")
- *   └─ UnrecoverableKeyException(null)
- *       └─ FailedLoginException(null)
- *           └─ PKCS11Exception("CKR_PIN_INCORRECT")
- * </pre>
+ * <ul>
+ *   <li>{@code org.xipki.pkcs11.wrapper.PKCS11Exception} — agent'ın kullandığı IAIK / xipki
+ *       wrapper'ı (sayısal {@code CKR} kodu taşır).
+ *   <li>{@code iaik.pkcs.pkcs11.wrapper.PKCS11Exception} — alttaki IAIK JNI katmanı.
+ *   <li>Adı {@code PKCS11Exception} olan ve mesajı {@code CKR_} ile başlayan herhangi bir sınıf
+ *       (üçüncü parti sarmalayıcılar için savunmacı eşleşme).
+ * </ul>
  *
- * <p>{@link Pkcs11Session#open} eskiden sadece üstteki "load failed" mesajına bakıyordu; bu yüzden
- * yanlış PIN'de bile {@code PKCS11_UNAVAILABLE} gibi yanıltıcı kodlar dönüyordu. Bu helper cause
- * zincirini gezerek {@code PKCS11Exception}'ı yakalıyor; reflection kullanmadan sadece sınıf adı +
- * mesaj string'i üzerinden iş görüyor (JDK iç paket erişim ihtiyacı yok).
- *
- * <p>{@link #classify(Throwable)} bilinen PIN-ilişkili kodları yapısal {@link Outcome} olarak
- * döndürür; bilinmeyen kodlar için {@code outcome.kind == Kind.UNKNOWN} olur ve çağıran kod {@code
- * Pkcs11LibraryException} fırlatabilir.
+ * <p>{@link #classify(Throwable)} bilinen kodları yapısal {@link Outcome} olarak döndürür;
+ * bilinmeyen kodlar için {@code outcome.kind == Kind.UNKNOWN} olur. {@link #toException} bunu HTTP
+ * katmanının anladığı exception'a çevirir; {@link #isSessionLoss} {@link
+ * IaikPkcs11Signer#execute}'un otomatik kurtarma kararını verir.
  */
 public final class Pkcs11Errors {
 
-  /** SunPKCS11 wrapper'ının dahili sınıf adı. Reflection değil, sadece string karşılaştırması. */
-  private static final String PKCS11_EXCEPTION_FQN = "sun.security.pkcs11.wrapper.PKCS11Exception";
+  /** Kart kilidi zamanında alınamadı (başka bir işlem kartı kullanıyor) — 503. */
+  public static final String CARD_BUSY_CODE = "PKCS11_CARD_BUSY";
+
+  /** PKCS#11 oturumu otomatik kurtarma denemelerine rağmen tekrar tekrar koptu — 503. */
+  public static final String SESSION_LOST_CODE = "PKCS11_SESSION_LOST";
+
+  /** Kartın oturum tablosu dolu ({@code CKR_SESSION_COUNT}) — 503. */
+  public static final String SESSION_LIMIT_CODE = "PKCS11_SESSION_LIMIT";
 
   /** {@link Throwable#getCause} loop koruması için maksimum derinlik. */
   private static final int MAX_DEPTH = 16;
@@ -69,22 +73,17 @@ public final class Pkcs11Errors {
   }
 
   /**
-   * SunPKCS11'in {@code KeyStore.load} sırasında fırlattığı hatayı, cause zincirini gezerek alttaki
-   * {@code PKCS11Exception}'ın {@code CKR_xxx} koduna göre yapısal exception'a çevirir.
+   * Bir PKCS#11 çağrısının hatasını ({@code C_Login}, {@code C_OpenSession}, ...) yapısal
+   * exception'a çevirir: PIN hataları → {@link Pkcs11AuthException} (401/423), oturum kaybı →
+   * {@code PKCS11_SESSION_LOST}, oturum tablosu dolu → {@code PKCS11_SESSION_LIMIT}, geri kalanı
+   * {@code PKCS11_UNAVAILABLE} (CKR koduyla zenginleştirilmiş mesaj). Cause her durumda korunur;
+   * {@link #isSessionLoss} sarılmış exception üzerinde de çalışır.
    *
-   * <p>Eski string-tabanlı heuristic ({@code msg.contains("pin")}) en üstteki {@code "load failed"}
-   * mesajına bakıyordu ve gerçek PIN hatasını ıskalıyordu — sonuç olarak yanlış PIN yanıtı {@code
-   * 503 PKCS11_UNAVAILABLE} dönüyordu. Yeni davranış: PKCS#11 v2.40 §A "Return Values" tablosundaki
-   * sembolik koda göre uygun exception + frontend dostu detaylar.
-   *
-   * <p>{@link Pkcs11Session#open} ve {@link
-   * io.mersel.dss.agent.api.services.signature.XadesService} (explicit {@code AuthProvider.login}
-   * yolu) bu metodu çağırır; PIN/Library hatası sınıflandırması tek noktadan yapılır.
+   * @param operation mesajda görünen PKCS#11 çağrısı (ör. {@code "C_Login"})
    */
-  public static RuntimeException mapKeyStoreLoadFailure(Throwable loadFail) {
-    Outcome outcome = classify(loadFail);
-    String topMsg =
-        loadFail.getMessage() == null ? loadFail.getClass().getSimpleName() : loadFail.getMessage();
+  public static RuntimeException toException(Throwable cause, String operation) {
+    Outcome outcome = classify(cause);
+    String op = operation == null ? "PKCS#11" : operation;
     switch (outcome.getKind()) {
       case PIN_INCORRECT:
       case PIN_LOCKED:
@@ -93,35 +92,79 @@ public final class Pkcs11Errors {
         return new Pkcs11AuthException(
             outcome.getErrorCode(),
             outcome.getMessage(),
-            loadFail,
+            cause,
             outcome.getPkcs11Code(),
             outcome.isLocked(),
             outcome.getAttemptsRemainingHint());
       case DEVICE_REMOVED:
-        // Akıllı kart fiziksel olarak çıkarıldı / sürücü hatası — auth değil, donanım sorunu.
-        // SmartCardException kullanmak daha doğru olabilirdi ama burada sebep zinciri PIN-flow
-        // ortasından geliyor; library exception 503 davranışı yeterince anlamlı.
+        // Kart fiziksel olarak çıkarıldı / sürücü hatası — auth değil, donanım sorunu.
         return new Pkcs11LibraryException(
             "PKCS#11 cihaz hatası (" + outcome.getPkcs11Code() + "): " + outcome.getMessage(),
-            loadFail);
+            cause);
       case SESSION_BUSY:
         return new Pkcs11LibraryException(
             "PKCS#11 oturumu meşgul (" + outcome.getPkcs11Code() + "): " + outcome.getMessage(),
-            loadFail);
+            cause);
+      case SESSION_LOST:
+      case SESSION_LIMIT:
+        return new Pkcs11LibraryException(
+            outcome.getErrorCode(),
+            op + " başarısız (" + outcome.getPkcs11Code() + "): " + outcome.getMessage(),
+            cause);
       case UNKNOWN:
       default:
-        // Ne PIN koduna ne donanım koduna eşleşmedi — istisnai ama mümkün (eski sürücü, custom
-        // CKR_VENDOR_xxx). Eski davranışa düş: PKCS11_UNAVAILABLE ama mesajı CKR ile zenginleştir.
         String suffix = outcome.getPkcs11Code() == null ? "" : " (" + outcome.getPkcs11Code() + ")";
-        return new Pkcs11LibraryException(
-            "PKCS#11 keystore yüklenemedi: " + topMsg + suffix, loadFail);
+        String msg =
+            cause == null
+                ? "bilinmeyen hata"
+                : (cause.getMessage() == null
+                    ? cause.getClass().getSimpleName()
+                    : cause.getMessage());
+        return new Pkcs11LibraryException(op + " başarısız: " + msg + suffix, cause);
     }
   }
 
   /**
-   * {@code throwable} ve cause zincirinde {@code sun.security.pkcs11.wrapper.PKCS11Exception}
-   * sınıfından bir node ararsa onun mesajını ({@code CKR_xxx}) döndürür; yoksa null. Cycle koruması
-   * IdentityHashMap ile yapılır.
+   * Cause zincirinde PKCS#11 oturumunun kaybedildiğini gösteren bir kod var mı? {@link
+   * IaikPkcs11Signer#execute} bu durumda iş birimini taze oturumla / sürücüyü yeniden başlatarak
+   * tekrar dener. PIN hataları <b>asla</b> oturum kaybı sayılmaz (tekrar denemek kart kilit
+   * sayacını harcar).
+   *
+   * <ul>
+   *   <li>{@code CKR_SESSION_HANDLE_INVALID} / {@code CKR_SESSION_CLOSED} — oturum kart / sürücü
+   *       tarafında düşürüldü (kart reset, başka uygulama, sürücü oturum tablosu).
+   *   <li>{@code CKR_USER_NOT_LOGGED_IN} — başarılı login sonrası login state kayboldu.
+   *   <li>{@code CKR_CRYPTOKI_NOT_INITIALIZED} — kütüphane process içinde finalize edilmiş.
+   * </ul>
+   */
+  public static boolean isSessionLoss(Throwable t) {
+    String ckr = extractCkrCode(t);
+    return "CKR_SESSION_HANDLE_INVALID".equals(ckr)
+        || "CKR_SESSION_CLOSED".equals(ckr)
+        || "CKR_USER_NOT_LOGGED_IN".equals(ckr)
+        || "CKR_CRYPTOKI_NOT_INITIALIZED".equals(ckr);
+  }
+
+  /**
+   * {@link IaikPkcs11Signer#execute} tüm kurtarma denemelerini tükettiğinde kullanıcıya dönen hata.
+   */
+  static Pkcs11LibraryException sessionLost(String operation, Throwable last) {
+    String ckr = extractCkrCode(last);
+    return new Pkcs11LibraryException(
+        SESSION_LOST_CODE,
+        "Akıllı kartla PKCS#11 oturumu tekrar tekrar koptu ("
+            + (ckr == null ? "oturum kaybı" : ckr)
+            + ", işlem: "
+            + operation
+            + "). Agent oturumu yeniden açtı ve kart sürücüsünü yeniden başlattı ama işlem yine"
+            + " tamamlanamadı. Kartı okuyucudan çıkarıp takın; sorun sürerse kartı aynı anda"
+            + " kullanan başka bir uygulamayı (e-imza aracı, tarayıcı eklentisi) kapatın.",
+        last);
+  }
+
+  /**
+   * {@code throwable} ve cause zincirindeki ilk PKCS#11 exception'ının {@code CKR_xxx} sembolik
+   * kodunu döndürür; yoksa null. Cycle koruması IdentityHashMap ile yapılır.
    */
   public static String extractCkrCode(Throwable throwable) {
     if (throwable == null) {
@@ -136,18 +179,9 @@ public final class Pkcs11Errors {
       }
       seen.put(cur, Boolean.TRUE);
 
-      if (PKCS11_EXCEPTION_FQN.equals(cur.getClass().getName())) {
-        String msg = cur.getMessage();
-        if (msg != null) {
-          // PKCS11Exception.toString() bazen "CKR_xxx (0x00000060)" döndürür; sadece ilk token'ı
-          // al.
-          String token = msg.trim();
-          int sp = token.indexOf(' ');
-          if (sp > 0) {
-            token = token.substring(0, sp);
-          }
-          return token.toUpperCase(Locale.ROOT);
-        }
+      String code = ckrOf(cur);
+      if (code != null) {
+        return code;
       }
       cur = cur.getCause();
       depth++;
@@ -155,10 +189,37 @@ public final class Pkcs11Errors {
     return null;
   }
 
+  private static String ckrOf(Throwable t) {
+    if (t instanceof org.xipki.pkcs11.wrapper.PKCS11Exception) {
+      return PKCS11Constants.ckrCodeToName(
+          ((org.xipki.pkcs11.wrapper.PKCS11Exception) t).getErrorCode());
+    }
+    if (t instanceof iaik.pkcs.pkcs11.wrapper.PKCS11Exception) {
+      return PKCS11Constants.ckrCodeToName(
+          ((iaik.pkcs.pkcs11.wrapper.PKCS11Exception) t).getErrorCode());
+    }
+    if ("PKCS11Exception".equals(t.getClass().getSimpleName())) {
+      String msg = t.getMessage();
+      if (msg != null) {
+        // Bazı sarmalayıcılar "CKR_xxx (0x00000060)" döndürür; yalnız ilk token'ı al.
+        String token = msg.trim();
+        int sp = token.indexOf(' ');
+        if (sp > 0) {
+          token = token.substring(0, sp);
+        }
+        token = token.toUpperCase(Locale.ROOT);
+        if (token.startsWith("CKR_")) {
+          return token;
+        }
+      }
+    }
+    return null;
+  }
+
   /**
-   * Yakalanan exception'ı PKCS#11 spec'ine göre yapısal {@link Outcome}'a çevirir. PIN-ilişkili
-   * bilinen kodlar tanımlıdır; geri kalanı {@link Kind#UNKNOWN} olarak işaretlenir ve çağıran
-   * tarafa düşer (genelde {@code PKCS11_UNAVAILABLE}).
+   * Yakalanan exception'ı PKCS#11 spec'ine göre yapısal {@link Outcome}'a çevirir. Bilinmeyen
+   * kodlar {@link Kind#UNKNOWN} olarak işaretlenir ve çağıran tarafa düşer (genelde {@code
+   * PKCS11_UNAVAILABLE}).
    *
    * <p>Frontend uyumluluğu için ürettiğimiz {@code errorCode}'lar {@link
    * io.mersel.dss.agent.api.models.ErrorModel#code} alanında olduğu gibi yer alır.
@@ -210,6 +271,26 @@ public final class Pkcs11Errors {
             false,
             null,
             "Karta zaten oturum açılmış. Diğer uygulamayı kapatıp tekrar deneyin.");
+      case "CKR_SESSION_HANDLE_INVALID":
+      case "CKR_SESSION_CLOSED":
+      case "CKR_USER_NOT_LOGGED_IN":
+      case "CKR_CRYPTOKI_NOT_INITIALIZED":
+        return new Outcome(
+            Kind.SESSION_LOST,
+            SESSION_LOST_CODE,
+            ckr,
+            false,
+            null,
+            "Kartla PKCS#11 oturumu koptu. Kartı çıkarıp takın ve tekrar deneyin.");
+      case "CKR_SESSION_COUNT":
+        return new Outcome(
+            Kind.SESSION_LIMIT,
+            SESSION_LIMIT_CODE,
+            ckr,
+            false,
+            null,
+            "Kartın oturum tablosu dolu. Kartı kullanan diğer uygulamaları kapatın veya kartı"
+                + " çıkarıp takın.");
       case "CKR_TOKEN_NOT_PRESENT":
       case "CKR_DEVICE_REMOVED":
       case "CKR_DEVICE_ERROR":
@@ -239,6 +320,10 @@ public final class Pkcs11Errors {
     SESSION_BUSY,
     /** Kart fiziksel olarak çekildi / sürücü hatası. */
     DEVICE_REMOVED,
+    /** PKCS#11 oturumu kart / sürücü tarafında düşürüldü (otomatik kurtarma adayı). */
+    SESSION_LOST,
+    /** Kartın oturum tablosu dolu. */
+    SESSION_LIMIT,
     /** PKCS11Exception bulundu ama bilinen tablo eşleşmedi. */
     UNKNOWN
   }
@@ -295,8 +380,8 @@ public final class Pkcs11Errors {
     /**
      * Frontend için kullanıcı dostu deneme hakkı ipucu. Şu anda yalnız {@code "0"} (kilitli) döner.
      * PKCS#11 v2.20 {@code CKF_USER_PIN_FINAL_TRY} / {@code CKF_USER_PIN_COUNT_LOW} bayraklarını
-     * okuyup {@code "1"} / {@code "low"} döndürmek için ileride {@code C_GetTokenInfo} reflection
-     * entegrasyonu eklenebilir.
+     * okuyup {@code "1"} / {@code "low"} döndürmek için ileride {@code C_GetTokenInfo} entegrasyonu
+     * eklenebilir.
      */
     public String getAttemptsRemainingHint() {
       return attemptsRemainingHint;

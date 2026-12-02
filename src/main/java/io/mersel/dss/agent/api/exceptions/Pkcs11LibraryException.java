@@ -27,8 +27,8 @@
 package io.mersel.dss.agent.api.exceptions;
 
 /**
- * PKCS#11 paylaşımlı kütüphane (DLL/SO/DYLIB) bulunamadı, yüklenemedi veya SunPKCS11 provider'ı
- * initialize edilemedi.
+ * PKCS#11 paylaşımlı kütüphane (DLL/SO/DYLIB) yüklenemedi / initialize edilemedi ya da kartla
+ * PKCS#11 oturumu kurulamadı / sürdürülemedi. HTTP 503.
  */
 public class Pkcs11LibraryException extends SignerException {
   private static final long serialVersionUID = 1L;
@@ -39,5 +39,13 @@ public class Pkcs11LibraryException extends SignerException {
 
   public Pkcs11LibraryException(String message, Throwable cause) {
     super("PKCS11_UNAVAILABLE", message, cause);
+  }
+
+  /**
+   * {@code PKCS11_UNAVAILABLE} yerine daha özel bir 503 kodu (ör. {@code PKCS11_SESSION_LOST},
+   * {@code PKCS11_CARD_BUSY}) taşımak için.
+   */
+  public Pkcs11LibraryException(String errorCode, String message, Throwable cause) {
+    super(errorCode, message, cause);
   }
 }

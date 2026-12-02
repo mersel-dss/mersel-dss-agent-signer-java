@@ -35,6 +35,7 @@ import java.util.Set;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.xipki.pkcs11.wrapper.MechanismInfo;
 
 import io.mersel.dss.agent.api.exceptions.Pkcs11LibraryException;
 
@@ -43,22 +44,15 @@ import io.mersel.dss.agent.api.exceptions.Pkcs11LibraryException;
  * <b>PIN'siz</b> okur.
  *
  * <p>"Bazı kartlarda imzalama çalışıyor, bazılarında 'Unsupported parameters' hatası alıyoruz"
- * sorusunun cevabını veren tek araç. AKIS / SafeSign / Gemalto firmware revizyonları farklı
- * mekanizma setleri açar; xades4j default profili karta uymadığında imzalama patlar. Bu probe ile
- * {@code SignatureProfileResolver} hangi mekanizmanın olduğunu/olmadığını görür ve uygun fallback
- * stratejisini seçer.
+ * sorusunun cevabını veren araç. AKIS / SafeSign / Gemalto firmware revizyonları farklı mekanizma
+ * setleri açar; {@code SignatureProfileResolver} ve tanılama ekranı hangi mekanizmanın olup
+ * olmadığını buradan görür.
  *
  * <h2>PIN gerektirmez</h2>
  *
- * PKCS#11 spec §10.4: {@code C_GetMechanismList} ve {@code C_GetMechanismInfo} public session'da
- * (login öncesi) çağrılabilir. {@link Pkcs11PublicCertificateReader} ile aynı yaklaşım — token
- * sayacı harcanmaz.
- *
- * <h2>Reflection kısıtlamaları</h2>
- *
- * Bazı JDK 1.8 patch sürümlerinde {@code C_GetMechanismList} private ya da modüle ait olabilir;
- * lookup başarısızsa boş bir result döneriz ({@link ProbeResult#supported}=false). Bu durum
- * frontend'e açıkça yansır; tanılamaya geçmez ama imzalama akışı yine çalışır.
+ * PKCS#11 spec §10.4: {@code C_GetMechanismList}, {@code C_GetMechanismInfo} ve {@code
+ * C_GetTokenInfo} login öncesi çağrılabilir. {@link IaikPkcs11Signer#openPublic} salt-okunur
+ * oturumu kullanılır ve okuma sonrası kapatılır — token sayacı harcanmaz, kartta oturum kalmaz.
  */
 public final class Pkcs11MechanismProbe {
 
@@ -72,108 +66,82 @@ public final class Pkcs11MechanismProbe {
    * Verilen PKCS#11 lib'inin <b>ilk</b> token bulunan slot'undan mekanizma listesini ve token
    * info'yu okur. Hiç token yoksa {@link ProbeResult#empty(Path)} döner.
    *
-   * @throws Pkcs11LibraryException reflection veya {@code C_GetSlotList} başarısızsa
+   * @throws Pkcs11LibraryException kütüphane yüklenemez veya {@code C_GetSlotList} başarısızsa
    */
-  public static ProbeResult probe(Path libraryPath) {
+  public static ProbeResult probe(final Path libraryPath) {
     if (libraryPath == null) {
       throw new IllegalArgumentException("libraryPath null olamaz.");
     }
-    Pkcs11Reflection r = Pkcs11Reflection.load();
-    Object p11 = r.getInstance(libraryPath.toString());
-
-    long[] slotList;
-    try {
-      slotList = r.getSlotList(p11, true);
-    } catch (ReflectiveOperationException e) {
-      throw new Pkcs11LibraryException(
-          "C_GetSlotList başarısız (" + libraryPath + "): " + rootMessage(e), e);
-    }
-    if (slotList == null || slotList.length == 0) {
-      log.debug("Mekanizma probe: slot/token yok ({}).", libraryPath);
-      return ProbeResult.empty(libraryPath);
-    }
-
-    long firstSlot = slotList[0];
-    return probeSlot(libraryPath, firstSlot);
+    return IaikPkcs11Signer.execute(
+        libraryPath,
+        "mekanizma-keşfi",
+        () -> {
+          long[] slotList = IaikPkcs11Signer.tokenPresentSlotIds(libraryPath);
+          if (slotList.length == 0) {
+            log.debug("Mekanizma probe: slot/token yok ({}).", libraryPath);
+            return ProbeResult.empty(libraryPath);
+          }
+          return probeSlotOnce(libraryPath, slotList[0]);
+        });
   }
 
   /**
    * Belirli bir slot için mekanizma listesini okur. {@link #probe(Path)} default olarak ilk slot'u
-   * kullanır; multi-slot HSM senaryosunda doğrudan slot ID belirten bu overload'ı çağır.
+   * kullanır; multi-slot senaryosunda doğrudan slot ID belirten bu overload'ı çağır.
    */
-  public static ProbeResult probeSlot(Path libraryPath, long slotID) {
-    Pkcs11Reflection r = Pkcs11Reflection.load();
-    Object p11 = r.getInstance(libraryPath.toString());
-
-    Pkcs11Reflection.TokenInfo tokenInfo = null;
-    try {
-      tokenInfo = r.getTokenInfo(p11, slotID);
-    } catch (ReflectiveOperationException e) {
-      log.debug("C_GetTokenInfo başarısız (slot={}): {}", slotID, rootMessage(e));
-    } catch (Throwable t) {
-      log.debug("C_GetTokenInfo throw: {}", t.getMessage());
+  public static ProbeResult probeSlot(final Path libraryPath, final long slotID) {
+    if (libraryPath == null) {
+      throw new IllegalArgumentException("libraryPath null olamaz.");
     }
-
-    if (!r.supportsMechanismList()) {
-      log.warn(
-          "PKCS11 wrapper bu JDK'da C_GetMechanismList açık değil; mekanizma listesi okunamadı.");
-      return new ProbeResult(libraryPath, slotID, tokenInfo, null, false);
-    }
-
-    long[] ckmList;
-    try {
-      ckmList = r.getMechanismList(p11, slotID);
-    } catch (ReflectiveOperationException e) {
-      log.debug("C_GetMechanismList başarısız (slot={}): {}", slotID, rootMessage(e));
-      return new ProbeResult(libraryPath, slotID, tokenInfo, null, false);
-    } catch (Throwable t) {
-      // Bazı sürücüler null check yapmadan crash eder; defansif yutalım.
-      log.debug("C_GetMechanismList throw: {}", t.getMessage());
-      return new ProbeResult(libraryPath, slotID, tokenInfo, null, false);
-    }
-
-    if (ckmList == null) {
-      return new ProbeResult(libraryPath, slotID, tokenInfo, null, false);
-    }
-
-    List<MechanismEntry> entries = new ArrayList<MechanismEntry>(ckmList.length);
-    for (long ckm : ckmList) {
-      String name = Pkcs11Mechanisms.nameOf(ckm);
-      Pkcs11Reflection.MechanismInfo info = null;
-      try {
-        info = r.getMechanismInfo(p11, slotID, ckm);
-      } catch (ReflectiveOperationException ignored) {
-        /* CK_MECHANISM_INFO opsiyonel, devam et */
-      } catch (Throwable t) {
-        // Sürücü stabilitesi belirsiz — defansif yut ama ilk seferde görünür kılmak için
-        // warn seviyesinde logla. Sürücü crash'i tekrarlıyorsa logback config'i ile
-        // bu sınıfın log seviyesi düşürülebilir.
-        log.warn(
-            "C_GetMechanismInfo beklenmedik throw (slot={}, ckm=0x{}): {}",
-            slotID,
-            Long.toHexString(ckm),
-            t.toString());
-      }
-      if (info != null) {
-        entries.add(
-            new MechanismEntry(
-                ckm,
-                name,
-                info.minKeySize,
-                info.maxKeySize,
-                info.flags,
-                Pkcs11Mechanisms.decodeFlags(info.flags)));
-      } else {
-        entries.add(new MechanismEntry(ckm, name, -1L, -1L, 0L, Collections.<String>emptyList()));
-      }
-    }
-    return new ProbeResult(libraryPath, slotID, tokenInfo, entries, true);
+    return IaikPkcs11Signer.execute(
+        libraryPath, "mekanizma-keşfi", () -> probeSlotOnce(libraryPath, slotID));
   }
 
-  private static String rootMessage(Throwable t) {
-    if (t == null) return "";
-    Throwable cause = t.getCause() != null ? t.getCause() : t;
-    return cause.getMessage() == null ? cause.getClass().getSimpleName() : cause.getMessage();
+  private static ProbeResult probeSlotOnce(Path libraryPath, long slotID) {
+    try (IaikPkcs11Signer card = IaikPkcs11Signer.openPublic(libraryPath, slotID)) {
+      IaikPkcs11Signer.TokenDetails tokenInfo = card.tokenDetails();
+      long[] ckmList = card.mechanismList();
+      if (ckmList.length == 0) {
+        log.debug("C_GetMechanismList boş / okunamadı (slot={}, lib={}).", slotID, libraryPath);
+        return new ProbeResult(libraryPath, slotID, tokenInfo, null, false);
+      }
+      List<MechanismEntry> entries = new ArrayList<MechanismEntry>(ckmList.length);
+      for (long ckm : ckmList) {
+        String name = Pkcs11Mechanisms.nameOf(ckm);
+        MechanismInfo info = card.mechanismInfo(ckm);
+        if (info != null) {
+          entries.add(
+              new MechanismEntry(
+                  ckm,
+                  name,
+                  info.getMinKeySize(),
+                  info.getMaxKeySize(),
+                  info.getFlags(),
+                  Pkcs11Mechanisms.decodeFlags(info.getFlags())));
+        } else {
+          entries.add(new MechanismEntry(ckm, name, -1L, -1L, 0L, Collections.<String>emptyList()));
+        }
+      }
+      return new ProbeResult(libraryPath, slotID, tokenInfo, entries, true);
+    }
+  }
+
+  /**
+   * Kart serisini gizlilik için maskeler (ilk 4 + son 2 karakter); 6 karakter ve altı olduğu gibi
+   * döner (eşleştirme mümkün olsun). Boş / null → null.
+   */
+  public static String maskSerial(String serial) {
+    if (serial == null) {
+      return null;
+    }
+    String trimmed = serial.trim();
+    if (trimmed.isEmpty()) {
+      return null;
+    }
+    if (trimmed.length() <= 6) {
+      return trimmed;
+    }
+    return trimmed.substring(0, 4) + "***" + trimmed.substring(trimmed.length() - 2);
   }
 
   /* ------------------- result types ------------------- */
@@ -185,14 +153,14 @@ public final class Pkcs11MechanismProbe {
   public static final class ProbeResult {
     private final Path libraryPath;
     private final long slotID;
-    private final Pkcs11Reflection.TokenInfo tokenInfo;
+    private final IaikPkcs11Signer.TokenDetails tokenInfo;
     private final List<MechanismEntry> mechanisms;
     private final boolean supported;
 
     ProbeResult(
         Path libraryPath,
         long slotID,
-        Pkcs11Reflection.TokenInfo tokenInfo,
+        IaikPkcs11Signer.TokenDetails tokenInfo,
         List<MechanismEntry> mechanisms,
         boolean supported) {
       this.libraryPath = libraryPath;
@@ -244,23 +212,36 @@ public final class Pkcs11MechanismProbe {
     }
 
     public String getTokenLabel() {
-      return tokenInfo != null ? tokenInfo.label : null;
+      return tokenInfo != null ? tokenInfo.getLabel() : null;
     }
 
     public String getTokenManufacturerId() {
-      return tokenInfo != null ? tokenInfo.manufacturerId : null;
+      return tokenInfo != null ? tokenInfo.getManufacturerId() : null;
     }
 
     public String getTokenModel() {
-      return tokenInfo != null ? tokenInfo.model : null;
+      return tokenInfo != null ? tokenInfo.getModel() : null;
     }
 
     public String getTokenFirmwareVersion() {
-      return tokenInfo != null ? tokenInfo.firmwareVersion : null;
+      return tokenInfo != null ? tokenInfo.getFirmwareVersion() : null;
     }
 
     public String getTokenHardwareVersion() {
-      return tokenInfo != null ? tokenInfo.hardwareVersion : null;
+      return tokenInfo != null ? tokenInfo.getHardwareVersion() : null;
+    }
+
+    /**
+     * Kartın o an raporladığı açık oturum sayısı ({@code CK_TOKEN_INFO.ulSessionCount}); sürücü
+     * vermiyorsa {@code null}. Agent dışı uygulamaların kartı meşgul edip etmediğini görmek için.
+     */
+    public Long getTokenSessionCount() {
+      return tokenInfo != null ? tokenInfo.getSessionCount() : null;
+    }
+
+    /** Kartın azami oturum sayısı ({@code ulMaxSessionCount}); bilinmiyorsa {@code null}. */
+    public Long getTokenMaxSessionCount() {
+      return tokenInfo != null ? tokenInfo.getMaxSessionCount() : null;
     }
 
     /**
@@ -268,14 +249,7 @@ public final class Pkcs11MechanismProbe {
      * serisi log'a / response'a düşmez.
      */
     public String getTokenSerialMasked() {
-      String s = tokenInfo == null ? null : tokenInfo.serial;
-      if (s == null || s.isEmpty()) return null;
-      String trimmed = s.trim();
-      if (trimmed.length() <= 6) {
-        // Çok kısa — tamamı gözüksün de eşleştirme mümkün olsun.
-        return trimmed;
-      }
-      return trimmed.substring(0, 4) + "***" + trimmed.substring(trimmed.length() - 2);
+      return maskSerial(tokenInfo == null ? null : tokenInfo.getSerialNumber());
     }
 
     /** Mekanizma sembolik isimlerinin tek-satır seti (tanılama JSON'u için kısa form). */

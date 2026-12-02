@@ -66,10 +66,9 @@ import io.mersel.dss.agent.api.services.virtualtoken.VirtualToken;
 
 /**
  * Verilen terminaldeki karta <b>PIN'siz</b> bağlanır, X.509 sertifikalarını {@link
- * Pkcs11PublicCertificateReader} üzerinden çeker (low-level {@code C_FindObjects} → SunPKCS11
- * P11KeyStore'un {@code CKF_LOGIN_REQUIRED} yüzünden zorladığı C_Login'i bypass eder). PIN yalnız
- * imzalama uçlarında ({@code /pades/sign}, {@code /xades/sign}, {@code POST /gibApplication})
- * istenir.
+ * Pkcs11PublicCertificateReader} üzerinden çeker (salt-okunur public oturumda {@code
+ * C_FindObjects}; {@code C_Login} yapılmaz). PIN yalnız imzalama uçlarında ({@code /pades/sign},
+ * {@code /xades/sign}, {@code POST /gibApplication}) istenir.
  *
  * <p>Sertifika zinciri token'daki tüm cert'lerden subject-issuer matching ile in-memory inşa edilir
  * ({@link #buildChainFromBundle}); KamuSM kartlarında ara/kök CA cert'leri genellikle birlikte

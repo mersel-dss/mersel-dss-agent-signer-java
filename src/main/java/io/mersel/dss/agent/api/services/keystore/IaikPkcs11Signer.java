@@ -32,78 +32,104 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.math.BigInteger;
+import java.nio.file.Path;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.xipki.pkcs11.wrapper.AttributeVector;
 import org.xipki.pkcs11.wrapper.Mechanism;
+import org.xipki.pkcs11.wrapper.MechanismInfo;
 import org.xipki.pkcs11.wrapper.PKCS11Constants;
 import org.xipki.pkcs11.wrapper.PKCS11Exception;
 import org.xipki.pkcs11.wrapper.PKCS11Module;
-import org.xipki.pkcs11.wrapper.PKCS11Token;
+import org.xipki.pkcs11.wrapper.Session;
 import org.xipki.pkcs11.wrapper.Slot;
-import org.xipki.pkcs11.wrapper.TokenException;
+import org.xipki.pkcs11.wrapper.TokenInfo;
+import org.xipki.pkcs11.wrapper.Version;
 
 import io.mersel.dss.agent.api.exceptions.CertificateLookupException;
-import io.mersel.dss.agent.api.exceptions.Pkcs11AuthException;
 import io.mersel.dss.agent.api.exceptions.Pkcs11LibraryException;
 import io.mersel.dss.agent.api.exceptions.SmartCardException;
 
 /**
- * SunPKCS11 {@code P11KeyStore} katmanını tamamen <b>by-pass</b> eden PKCS#11 imzalama istemcisi.
- * IAIK PKCS#11 Wrapper kod tabanından türetilen {@code org.xipki:ipkcs11wrapper} (1.6.8 forku)
- * üzerinden doğrudan PKCS#11 spec çağrılarına ({@code C_OpenSession + C_Login + C_FindObjects +
- * C_SignInit + C_Sign}) iner.
+ * Akıllı kart (PKCS#11) ile konuşan <b>tek</b> kapı. PIN doğrulama, sertifika listeleme, mekanizma
+ * keşfi, XAdES / counter-signature ve PAdES imzası bu sınıf üzerinden IAIK PKCS#11 Wrapper kod
+ * tabanından türetilen {@code org.xipki:ipkcs11wrapper} ile doğrudan PKCS#11 çağrılarına iner. JDK
+ * SunPKCS11 provider'ı hiçbir akıllı kart akışında kullanılmaz.
  *
- * <p><b>Neden var?</b> JDK 1.8 SunPKCS11 {@code P11KeyStore.engineLoad()} → {@code
- * mapPrivateKeys()} iki private key aynı {@code CKA_ID} taşıyorsa {@code KeyStoreException("invalid
- * KeyStore state: found 2 private keys sharing CKA_ID ...")} fırlatır. NES Bulut / Kamu SM dual-key
- * setup'ında (SIGN0 imzalama + SIGN1 anahtar uzlaşımı) sürücü her iki anahtarı aynı CKA_ID ile
- * yazar; SunPKCS11 keystore'u açılamaz, cert seçim mantığı dahi devreye giremez.
+ * <h2>Neden tek kapı?</h2>
  *
- * <p>IAIK / xipki Wrapper PKCS#11 spec'inin yapısal hale getirdiği bu fragility'i tanımaz: imza
- * akışında alias map kullanılmaz, doğrudan PKCS#11 object handle'larıyla çalışılır. Cert seçimi
- * token üzerinden CKA_LABEL / X.509 serial / SHA-1 thumbprint match'i ile yapılır; aynı CKA_ID
- * üzerindeki birden çok private key, {@code CKA_SIGN=TRUE} + {@code CKA_KEY_TYPE} eşlemesiyle
- * ayrıştırılır (SIGN0 seçilir, SIGN1 elenir).
+ * <p>SunPKCS11 her istekte yeni bir {@code Provider} kurar; provider'ın açtığı PKCS#11 oturumları
+ * {@code Security.removeProvider} ve GC sonrasında bile kapanmaz. Ölçümle doğrulandı: her XAdES
+ * imzası karta +1, her PIN doğrulaması +2 açık oturum bırakıyordu. Oturumlar agent ömrü boyunca
+ * birikir; AKİS gibi sürücülerin sınırlı oturum tablosu dolunca {@code C_Login} {@code
+ * CKR_SESSION_HANDLE_INVALID} ile düşer (sahada her 7. imzada bir tekrarlayan hata).
  *
- * <h2>Server-agent paritesi</h2>
- *
- * <p>Kardeş proje {@code mersel-dss-server-signer-java} aynı bağımlılığı HSM akışı için kullanır
- * ({@code IaikPkcs11Module}). Agent geçişi tek bağımlılık ve aynı kalıpla yapıldı; iki proje aynı
- * PKCS#11 katmanını paylaşır.
- *
- * <h2>Yaşam döngüsü</h2>
+ * <h2>Deterministik yaşam döngüsü</h2>
  *
  * <pre>
- *     try (IaikPkcs11Signer s = IaikPkcs11Signer.open(libPath, pin)) {
- *         NativeSigningKey key = s.findSigningKey("a2c3dfb6572a06");
- *         byte[] rawSig = s.sign(key, IaikPkcs11Signer.CKM_ECDSA, sha384OfTbs);
- *         // ... XAdES DOM enjeksiyonu ...
- *     } // closeAllSessions (logout dahil) — PKCS11Module cached, finalize JVM shutdown'da
+ *     IaikPkcs11Signer.execute(lib, "xades-imza", () -> {
+ *       try (IaikPkcs11Signer card = IaikPkcs11Signer.open(lib, pin, terminal)) {
+ *         NativeSigningKey key = card.findSigningKey(certId);
+ *         return card.signData(key, "SHA-256", tbs).getSignature();
+ *       } // C_Logout + C_CloseSession — kartta açık oturum kalmaz
+ *     });
  * </pre>
  *
- * <p>Thread-safe değildir; her imzalama akışı kendi instance'ını açmalı. Aynı PKCS#11 lib (`{@code
- * libakisp11.dylib}`) için {@link PKCS11Module} JVM yaşam boyu tek instance — {@code
- * CKR_CRYPTOKI_ALREADY_INITIALIZED} regresyonunu önlemek için module-level cache'lenir.
+ * <ul>
+ *   <li><b>Tek oturum / işlem:</b> {@link #open} bir oturum açar ve login olur; {@link #close}
+ *       logout yapar ve oturumu kapatır. Havuz yok, GC'ye bırakılan oturum yok.
+ *   <li><b>Kütüphane başına kilit:</b> aynı PKCS#11 kütüphanesine (kart sürücüsü) aynı anda tek
+ *       işlem gider; kart donanımı zaten seri çalışır. Kilit {@link #LOCK_TIMEOUT_MILLIS} içinde
+ *       alınamazsa {@code PKCS11_CARD_BUSY} döner (sonsuz bekleme yok).
+ *   <li><b>Oturum kaybında otomatik kurtarma:</b> {@link #execute} işlemi {@code
+ *       CKR_SESSION_HANDLE_INVALID} / {@code CKR_SESSION_CLOSED} / {@code CKR_USER_NOT_LOGGED_IN} /
+ *       {@code CKR_CRYPTOKI_NOT_INITIALIZED} ile düşerse önce taze bir oturumla, o da düşerse
+ *       sürücüyü ({@code C_Finalize + C_Initialize}) yeniden başlatarak tekrar dener. PIN
+ *       hatalarında asla tekrar denemez (kart kilitlenme sayacı harcanmaz). Kurtarılamazsa {@code
+ *       PKCS11_SESSION_LOST} döner.
+ *   <li><b>Gözlemlenebilirlik:</b> {@link #diagnosticsSnapshot()} açık oturum sayacını, oturum
+ *       kaybı / kurtarma / sürücü yeniden başlatma sayılarını destek paketine ve tanılama ekranına
+ *       taşır.
+ * </ul>
  *
- * <h2>JDK 17+ uyumu</h2>
+ * <h2>Kart / sürücü uyumu</h2>
  *
- * <p>xipki wrapper'ı JDK 9+'da modüller sistemi tarafından encapsulated olan {@code
- * jdk.crypto.cryptoki} modülünden hiçbir sınıfa ihtiyaç duymaz; sadece kendi JNI bridge'ini (jar
- * içinde bundled {@code natives/{unix,windows}/...libpkcs11wrapper}) kullanır. {@code add-exports}
- * JVM argümanı gerekmez.
+ * <ul>
+ *   <li>Sertifika seçimi PKCS#11 nesne handle'larıyla yapılır; aynı {@code CKA_ID}'yi paylaşan
+ *       birden çok private key (NES Bulut / Kamu SM SIGN0 + SIGN1) {@code CKA_SIGN} + {@code
+ *       CKA_KEY_TYPE} ile ayrıştırılır.
+ *   <li>İmza, digest yazılımda hesaplanıp tek {@code C_Sign} ile atılır ({@code CKM_RSA_PKCS} +
+ *       DigestInfo / {@code CKM_ECDSA}); yalnız birleşik mekanizma ({@code CKM_SHA256_RSA_PKCS}
+ *       vb.) sunan kartlarda otomatik olarak ona geçilir. Çok parçalı {@code C_SignUpdate}
+ *       kullanılmaz (AKİS / SafeSign raw-only firmware).
+ *   <li>{@code C_Initialize} AKİS macOS/Linux'un {@code CKR_ARGUMENTS_BAD} patolojisine karşı
+ *       NULL-args fallback'i içerir; bkz. {@link #initializeIdempotent}.
+ * </ul>
+ *
+ * <p>Instance'lar thread-safe değildir; her işlem kendi instance'ını açar. {@link PKCS11Module}
+ * kütüphane başına JVM ömrü boyunca tek instance'tır ({@code CKR_CRYPTOKI_ALREADY_INITIALIZED}
+ * regresyonunu önlemek için) ve JVM kapanışında finalize edilir. xipki wrapper'ı kendi JNI
+ * köprüsünü (jar içindeki {@code natives/...}) kullanır; JDK iç modüllerine erişim gerekmez.
  */
 public final class IaikPkcs11Signer implements AutoCloseable {
 
@@ -118,50 +144,86 @@ public final class IaikPkcs11Signer implements AutoCloseable {
   public static final long CKM_RSA_PKCS = 0x00000001L;
 
   public static final long CKM_ECDSA = 0x00001041L;
+  public static final long CKM_SHA224_RSA_PKCS = 0x00000046L;
   public static final long CKM_SHA256_RSA_PKCS = 0x00000040L;
   public static final long CKM_SHA384_RSA_PKCS = 0x00000041L;
   public static final long CKM_SHA512_RSA_PKCS = 0x00000042L;
+  public static final long CKM_ECDSA_SHA224 = 0x00001043L;
   public static final long CKM_ECDSA_SHA256 = 0x00001044L;
   public static final long CKM_ECDSA_SHA384 = 0x00001045L;
   public static final long CKM_ECDSA_SHA512 = 0x00001046L;
 
-  /** PKCS#11 v2.40 — sertifika nesnesi attribute'ları (xipki sembol değil long ID gerekir). */
-  private static final long CKA_LABEL = 0x00000003L;
+  /** PKCS#11 v2.40 — kullanıcı tipi ve nesne attribute'ları (xipki long ID bekler). */
+  private static final long CKU_USER = 1L;
 
+  private static final long CKA_LABEL = 0x00000003L;
   private static final long CKA_ID = 0x00000102L;
   private static final long CKA_VALUE = 0x00000011L;
   private static final long CKA_KEY_TYPE = 0x00000100L;
   private static final long CKA_SIGN = 0x00000108L;
 
+  /** PKCS#11 v2.40 §A dönüş kodları (yalnız bu sınıfın karar verdiği kodlar). */
+  private static final long CKR_FUNCTION_NOT_SUPPORTED = 0x00000054L;
+
+  private static final long CKR_KEY_FUNCTION_NOT_PERMITTED = 0x00000068L;
+  private static final long CKR_MECHANISM_INVALID = 0x00000070L;
+  private static final long CKR_MECHANISM_PARAM_INVALID = 0x00000071L;
+  private static final long CKR_SESSION_COUNT = 0x000000B1L;
+  private static final long CKR_TOKEN_WRITE_PROTECTED = 0x000000E2L;
+  private static final long CKR_USER_ALREADY_LOGGED_IN = 0x00000100L;
+
   /**
-   * {@code C_FindObjects} çağrılarında single-shot upper bound. PKCS#11 spec'i {@code long}
-   * dönebilirse de pratikte kart başına birkaç yüz objeyi geçmez; {@code Integer.MAX_VALUE} aşırı
-   * ve bazı sürücülerde sorun çıkarabilir.
+   * {@code C_FindObjects} çağrılarında single-shot upper bound. Pratikte kart başına birkaç yüz
+   * objeyi geçmez; {@code Integer.MAX_VALUE} bazı sürücülerde sorun çıkarabilir.
    */
   private static final int MAX_OBJECT_LIST = 1000;
+
+  /** Karttaki sertifikalardan kurulan zincirin azami derinliği (döngü koruması). */
+  private static final int MAX_CHAIN_DEPTH = 10;
+
+  /**
+   * {@link #execute} toplam deneme sayısı: 1 normal + 1 taze oturum + 1 sürücü yeniden başlatma.
+   */
+  static final int MAX_ATTEMPTS = 3;
+
+  /** Oturum kaybı sonrası yeniden denemeden önce kısa bekleme (kart / sürücü toparlansın). */
+  private static final long RETRY_BACKOFF_MILLIS = 300L;
 
   /**
    * Lib path → cached {@link ModuleEntry}. {@code C_Initialize} aynı lib için iki kez çağrılırsa
    * {@code CKR_CRYPTOKI_ALREADY_INITIALIZED} döner; bu cache'le önlenir. JVM shutdown hook sahiplik
    * bizdeyse module'leri finalize eder.
-   *
-   * <p>Each entry hangi modda init edildiğini de tutar — AKİS NULL-args fallback'i {@code
-   * singleThreaded=true} işaretler; {@link PKCS11Token} oluştururken {@code numSessions=1} verilir
-   * (PKCS#11 v2.40 §5.4 gereği NULL-args mode multi-thread garantisi vermez).
    */
   private static final Map<String, ModuleEntry> MODULE_CACHE =
       new ConcurrentHashMap<String, ModuleEntry>();
+
+  /** Lib path → o kütüphaneye giden tüm PKCS#11 çağrılarını sıraya sokan adil kilit. */
+  private static final Map<String, ReentrantLock> LIB_LOCKS =
+      new ConcurrentHashMap<String, ReentrantLock>();
 
   /**
    * Operatör için escape hatch: {@code PKCS11_NULL_INIT_ARGS=true} env var (veya {@code
    * -Dpkcs11.nullInitArgs=true} system property) verildiğinde standart {@code module.initialize()}
    * denenmeden doğrudan NULL-args yoluna gidilir. Auto-detect zaten CKR_ARGUMENTS_BAD'da devreye
    * girer; bu bayrak trial-and-error'u atlatmak isteyen operatörler için.
-   *
-   * <p>Aynı isim ve davranışla server projesinde {@code
-   * SignatureServiceConfiguration#pkcs11NullInitArgs} olarak mevcut.
    */
   private static final boolean FORCE_NULL_INIT_ARGS = readForceNullInitArgsFlag();
+
+  /**
+   * Kart kilidi için azami bekleme. Varsayılan 120 sn; {@code PKCS11_LOCK_TIMEOUT_SECONDS} env var
+   * veya {@code -Dpkcs11.lockTimeoutSeconds} ile değiştirilebilir.
+   */
+  static final long LOCK_TIMEOUT_MILLIS = readLockTimeoutMillis();
+
+  /* ------------------------- tanılama sayaçları ------------------------- */
+
+  private static final AtomicInteger OPEN_SESSIONS = new AtomicInteger();
+  private static final AtomicLong SESSIONS_OPENED = new AtomicLong();
+  private static final AtomicLong SESSION_LOSS_EVENTS = new AtomicLong();
+  private static final AtomicLong SESSION_LOSS_RECOVERED = new AtomicLong();
+  private static final AtomicLong SESSION_LOSS_UNRECOVERED = new AtomicLong();
+  private static final AtomicLong MODULE_RESETS = new AtomicLong();
+  private static volatile String lastSessionLoss;
 
   static {
     Runtime.getRuntime()
@@ -195,172 +257,419 @@ public final class IaikPkcs11Signer implements AutoCloseable {
     return propVal != null && (propVal.equalsIgnoreCase("true") || propVal.equals("1"));
   }
 
-  private final PKCS11Module module;
-  private final PKCS11Token token;
-  private boolean closed;
-
-  private IaikPkcs11Signer(PKCS11Module module, PKCS11Token token) {
-    this.module = module;
-    this.token = token;
+  private static long readLockTimeoutMillis() {
+    String raw = System.getProperty("pkcs11.lockTimeoutSeconds");
+    if (raw == null || raw.trim().isEmpty()) {
+      raw = System.getenv("PKCS11_LOCK_TIMEOUT_SECONDS");
+    }
+    long seconds = 120L;
+    if (raw != null && !raw.trim().isEmpty()) {
+      try {
+        seconds = Math.max(1L, Long.parseLong(raw.trim()));
+      } catch (NumberFormatException ignore) {
+        // Geçersiz değer — varsayılanda kal.
+      }
+    }
+    return TimeUnit.SECONDS.toMillis(seconds);
   }
 
+  private final String libKey;
+  private final ReentrantLock lock;
+  private final Slot slot;
+  private final Session session;
+  private final boolean loggedIn;
+  private long[] mechanismCache;
+  private boolean closed;
+
+  private IaikPkcs11Signer(
+      String libKey, ReentrantLock lock, Slot slot, Session session, boolean loggedIn) {
+    this.libKey = libKey;
+    this.lock = lock;
+    this.slot = slot;
+    this.session = session;
+    this.loggedIn = loggedIn;
+  }
+
+  /* ====================================================================== */
+  /* Açma / kapama                                                          */
+  /* ====================================================================== */
+
   /**
-   * Token'a R/W session açar ve {@code CKU_USER} olarak {@code C_Login} yapar. Birden fazla slot
-   * varsa içinde token bulunan ilk slot kullanılır. Aynı lib path için {@link PKCS11Module} JVM
-   * yaşam boyu tek instance'tır (cache); {@link PKCS11Token} her açma için yeni.
+   * Token'a oturum açar ve {@code CKU_USER} olarak {@code C_Login} yapar. Birden fazla slot varsa
+   * içinde token bulunan ilk slot kullanılır.
    *
-   * @throws Pkcs11LibraryException kütüphane initialize edilemediğinde / slot bulunamadığında
-   * @throws Pkcs11AuthException PIN reddi (CKR_PIN_INCORRECT, CKR_PIN_LOCKED, ...)
+   * @throws Pkcs11LibraryException kütüphane initialize edilemediğinde / oturum açılamadığında /
+   *     kart meşgulken
+   * @throws io.mersel.dss.agent.api.exceptions.Pkcs11AuthException PIN reddi (CKR_PIN_INCORRECT,
+   *     CKR_PIN_LOCKED, ...)
    * @throws SmartCardException slot listesinde token yoksa (kart çekilmiş veya okuyucu boş)
    */
-  public static IaikPkcs11Signer open(java.nio.file.Path libraryPath, String pin) {
+  public static IaikPkcs11Signer open(Path libraryPath, String pin) {
     return open(libraryPath, pin, null);
   }
 
   /**
-   * {@link #open(java.nio.file.Path, String)} ile aynı; ek olarak seçilen PC/SC okuyucu adını
-   * ({@code terminalName}) alır ve aynı kütüphanede birden çok token-present slot varsa açıklaması
-   * okuyucu adıyla eşleşen slot'u seçer (iki gerçek kart senaryosu). Eşleşme yoksa ilk
-   * token-present slot'a düşülür.
+   * {@link #open(Path, String)} ile aynı; ek olarak seçilen PC/SC okuyucu adını ({@code
+   * terminalName}) alır ve aynı kütüphanede birden çok token-present slot varsa açıklaması okuyucu
+   * adıyla eşleşen slot'u seçer (iki gerçek kart senaryosu). Eşleşme yoksa ilk token-present slot'a
+   * düşülür.
+   *
+   * <p>Oturum mümkünse R/W açılır (SunPKCS11 ve önceki IAIK yolu ile aynı); token yazmaya kapalıysa
+   * ({@code CKR_TOKEN_WRITE_PROTECTED}) R/O'ya düşülür. {@code C_Login} {@code
+   * CKR_USER_ALREADY_LOGGED_IN} dönerse (önceki bir sürecin login'i asılı kalmış) PIN'in gerçekten
+   * doğrulanması için logout + login yapılır.
    */
-  public static IaikPkcs11Signer open(
-      java.nio.file.Path libraryPath, String pin, String terminalName) {
-    if (libraryPath == null) {
-      throw new IllegalArgumentException("libraryPath null olamaz.");
-    }
-    // BouncyCastle pozisyonunu sabit tut — xades4j path'i bu metoddan ayrı çalışsa da JCA chain
-    // tutarlı olsun (PadesService software fallback'leri BC'ye sırt verir).
+  public static IaikPkcs11Signer open(Path libraryPath, String pin, String terminalName) {
+    requireLib(libraryPath);
+    // BouncyCastle pozisyonunu sabit tut — PAdES CMS üretimi ve sertifika doğrulama BC'ye dayanır.
     BouncyCastleSetup.ensureRegistered();
 
-    ModuleEntry entry;
+    String key = libraryPath.toString();
+    ReentrantLock lock = acquireLock(key, "kart oturumu");
+    Session session = null;
+    boolean success = false;
     try {
-      entry = openOrGetModule(libraryPath.toString());
-    } catch (IOException ioe) {
-      throw new Pkcs11LibraryException(
-          "PKCS#11 kütüphanesi açılamadı (" + libraryPath + "): " + ioe.getMessage(), ioe);
-    } catch (PKCS11Exception p11e) {
-      throw new Pkcs11LibraryException(
-          "PKCS#11 modülü initialize edilemedi (" + libraryPath + "): " + p11e.getMessage(), p11e);
-    }
-    PKCS11Module module = entry.module;
-
-    Slot[] slots;
-    try {
-      slots = module.getSlotList(true);
-    } catch (PKCS11Exception p11e) {
-      throw new Pkcs11LibraryException(
-          "C_GetSlotList başarısız (" + libraryPath + "): " + p11e.getMessage(), p11e);
-    }
-    if (slots == null || slots.length == 0) {
-      throw new SmartCardException("PKCS#11 kütüphanesi için takılı token yok: " + libraryPath);
-    }
-
-    char[] pinChars = pin == null ? new char[0] : pin.toCharArray();
-    org.xipki.pkcs11.wrapper.Token tokenObj =
-        selectSlot(slots, terminalName, libraryPath).getToken();
-
-    PKCS11Token p11Token;
-    try {
-      // AKİS NULL-args modu: PKCS#11 v2.40 §5.4 gereği kütüphane thread-unsafe sayılır;
-      // PKCS11Token pool'unu numSessions=1'e indir. Akıllı kart donanımı zaten paralel oturum
-      // kaldırmaz → kullanıcı için görünür performans kaybı yok.
-      if (entry.singleThreaded) {
-        p11Token = new PKCS11Token(tokenObj, false, pinChars, Integer.valueOf(1));
-      } else {
-        // PKCS11Token(token, readOnly=false, pin) ctor login dahil eder.
-        p11Token = new PKCS11Token(tokenObj, false, pinChars);
-      }
-    } catch (TokenException te) {
-      throw mapLoginFailure(te);
+      ModuleEntry entry = moduleFor(libraryPath);
+      Slot slot = selectSlot(tokenPresentSlots(entry, libraryPath), terminalName, libraryPath);
+      session = openSession(slot, true, libraryPath);
+      login(session, pin);
+      IaikPkcs11Signer signer = new IaikPkcs11Signer(key, lock, slot, session, true);
+      success = true;
+      return signer;
     } finally {
-      // PIN'i wipe et — xipki kendi kopyasını tutar.
-      Arrays.fill(pinChars, '\0');
+      if (!success) {
+        closeSessionQuietly(session);
+        lock.unlock();
+      }
     }
-    return new IaikPkcs11Signer(module, p11Token);
   }
 
   /**
-   * İçinde <b>token (kart) takılı</b> olan ilk slot'un PKCS#11 {@code slotID}'sini ({@code
-   * CK_SLOT_ID}) döndürür. SunPKCS11 config'ine {@code slot = <id>} satırı yazmak için kullanılır.
+   * Verilen slot'a <b>PIN'siz</b>, salt-okunur (R/O) bir public oturum açar. Sertifika listeleme ve
+   * mekanizma keşfi için: PKCS#11 v2.40 §10.4 gereği {@code CKO_CERTIFICATE} nesneleri ve mekanizma
+   * listesi login olmadan okunabilir; PIN sayacı harcanmaz.
    *
-   * <h3>Neden gerekli — "çok sürücülü firma" patolojisi</h3>
-   *
-   * <p>{@code SunPKCS11}, config'inde {@code slot} / {@code slotListIndex} verilmezse default
-   * olarak {@code C_GetSlotList()}'in <b>0. slot'unu</b> hedefler. Bir makinede birden çok akıllı
-   * kart sürücüsü kuruluyken (Aladdin VR Handler, Rainbow iKey Virtual Reader, ...) bu liste <b>boş
-   * sanal okuyucuları</b> da içerir. Gerçek kart 0. slot'ta değilse SunPKCS11 token bulamaz;
-   * provider hiçbir algoritma register etmez ve {@code KeyStore.getInstance("PKCS11", provider)} şu
-   * hatayı verir:
-   *
-   * <pre>
-   * NoSuchAlgorithmException: no such algorithm: PKCS11 for provider SunPKCS11-...
-   *   └─ KeyStoreException: PKCS11 not found
-   * </pre>
-   *
-   * <p>Bu metod {@code getSlotList(true)} (yalnız token-present slotlar) ile gerçek kartın slot'unu
-   * tespit eder; çağıran SunPKCS11'i o slot'a kilitleyerek phantom okuyuculardan etkilenmez. {@link
-   * #open}'ın izlediği "ilk token-present slot" mantığıyla birebir aynıdır; iki yol aynı kartı
-   * seçer.
-   *
-   * <h3>Maliyet</h3>
-   *
-   * <p>xipki {@link PKCS11Module} lib başına JVM-ömrü tek instance olarak cache'lendiği için (bkz.
-   * {@link #MODULE_CACHE}) bu çağrı ek bir {@code C_Initialize} maliyeti getirmez; modül daha sonra
-   * IAIK native imza yolunda yeniden kullanılır.
-   *
-   * <h3>Hata toleransı</h3>
-   *
-   * <p>Best-effort: native lib yüklenemez ({@code UnsatisfiedLinkError}), modül init edilemez veya
-   * slot okunamazsa boş döner — çağıran eski davranışa (slot satırsız config, yani SunPKCS11
-   * default slot 0) düşer. Bu metod <b>hiçbir zaman</b> imza/PIN akışını devirmez.
-   *
-   * @param libraryPath PKCS#11 kütüphane yolu ({@code null} ise boş döner)
-   * @return token-present ilk slot'un {@code slotID}'si; tespit edilemezse {@link
-   *     OptionalLong#empty()}
+   * @throws SmartCardException slot artık token-present değilse (kart çekildi)
    */
-  public static OptionalLong findTokenPresentSlotId(java.nio.file.Path libraryPath) {
+  public static IaikPkcs11Signer openPublic(Path libraryPath, long slotId) {
+    requireLib(libraryPath);
+    String key = libraryPath.toString();
+    ReentrantLock lock = acquireLock(key, "kart okuma");
+    Session session = null;
+    boolean success = false;
+    try {
+      ModuleEntry entry = moduleFor(libraryPath);
+      Slot slot = null;
+      for (Slot s : tokenPresentSlots(entry, libraryPath)) {
+        if (s.getSlotID() == slotId) {
+          slot = s;
+          break;
+        }
+      }
+      if (slot == null) {
+        throw new SmartCardException(
+            "PKCS#11 slot " + slotId + " artık takılı token içermiyor: " + libraryPath);
+      }
+      session = openSession(slot, false, libraryPath);
+      IaikPkcs11Signer signer = new IaikPkcs11Signer(key, lock, slot, session, false);
+      success = true;
+      return signer;
+    } finally {
+      if (!success) {
+        closeSessionQuietly(session);
+        lock.unlock();
+      }
+    }
+  }
+
+  /**
+   * Logout (login'li oturumda) + {@code C_CloseSession} + kilidi bırak. Idempotent. Hatalar yalnız
+   * debug loglanır: oturum handle'ı zaten geçersizse kapatılacak bir şey kalmamıştır.
+   */
+  @Override
+  public void close() {
+    if (closed) {
+      return;
+    }
+    closed = true;
+    try {
+      if (loggedIn) {
+        try {
+          session.logout();
+        } catch (Throwable t) {
+          log.debug("C_Logout uyarısı (lib={}): {}", libKey, t.getMessage());
+        }
+      }
+      closeSessionQuietly(session);
+    } finally {
+      if (lock.isHeldByCurrentThread()) {
+        lock.unlock();
+      } else {
+        log.warn(
+            "IaikPkcs11Signer.close() açan thread dışından çağrıldı; kart kilidi bırakılamadı"
+                + " (lib={}).",
+            libKey);
+      }
+    }
+  }
+
+  /* ====================================================================== */
+  /* Kilit + oturum kaybı kurtarma                                          */
+  /* ====================================================================== */
+
+  /**
+   * Kart üzerinde yapılan bir iş birimi. Gövde kendi {@link #open} / {@link #openPublic} çağrısını
+   * yapar (try-with-resources); oturum kaybında gövde baştan çalıştırılır, bu yüzden gövde yan
+   * etkisiz / tekrar edilebilir olmalıdır (çıktıyı en sonda yazın).
+   */
+  @FunctionalInterface
+  public interface CardWork<T, E extends Exception> {
+    T run() throws E;
+  }
+
+  /**
+   * {@code work}'ü kütüphane kilidi altında çalıştırır; oturum kaybında (bkz. {@link
+   * Pkcs11Errors#isSessionLoss}) önce taze bir oturumla, ardından sürücüyü yeniden başlatarak
+   * toplam {@value #MAX_ATTEMPTS} deneme yapar. PIN / sertifika / algoritma hataları olduğu gibi
+   * yukarı taşınır (tekrar denenmez).
+   *
+   * <p>İç içe çağrıda (aynı thread kilidi zaten tutuyorsa) tekrar deneme yapılmaz; dış {@code
+   * execute} kurtarmayı üstlenir.
+   *
+   * @param operation tanılama / log için kısa işlem adı (ör. {@code "xades-imza"})
+   * @throws Pkcs11LibraryException {@code PKCS11_SESSION_LOST} — tüm denemeler oturum kaybıyla
+   *     düştüyse; {@code PKCS11_CARD_BUSY} — kilit zamanında alınamadıysa
+   */
+  public static <T, E extends Exception> T execute(
+      Path libraryPath, String operation, CardWork<T, E> work) throws E {
+    requireLib(libraryPath);
+    String key = libraryPath.toString();
+    ReentrantLock lock = acquireLock(key, operation);
+    try {
+      if (lock.getHoldCount() > 1) {
+        return work.run();
+      }
+      Exception lastLoss = null;
+      boolean resetBeforeNext = false;
+      for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        if (attempt > 1) {
+          pause(RETRY_BACKOFF_MILLIS);
+          if (resetBeforeNext || attempt == MAX_ATTEMPTS) {
+            resetModule(key, operation);
+          }
+        }
+        try {
+          T result = work.run();
+          if (lastLoss != null) {
+            SESSION_LOSS_RECOVERED.incrementAndGet();
+            log.warn(
+                "PKCS#11 oturum kaybı kurtarıldı: işlem='{}' {}. denemede başarılı (lib={}).",
+                operation,
+                attempt,
+                key);
+          }
+          return result;
+        } catch (Exception e) {
+          if (!Pkcs11Errors.isSessionLoss(e)) {
+            throw e;
+          }
+          lastLoss = e;
+          String ckr = Pkcs11Errors.extractCkrCode(e);
+          resetBeforeNext = "CKR_CRYPTOKI_NOT_INITIALIZED".equals(ckr);
+          recordSessionLoss(operation, key, ckr, attempt);
+        }
+      }
+      SESSION_LOSS_UNRECOVERED.incrementAndGet();
+      throw Pkcs11Errors.sessionLost(operation, lastLoss);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private static ReentrantLock lockFor(String libKey) {
+    // ConcurrentHashMap.computeIfAbsent atomik — aynı kütüphane için tek kilit.
+    return LIB_LOCKS.computeIfAbsent(libKey, k -> new ReentrantLock(true));
+  }
+
+  private static ReentrantLock acquireLock(String libKey, String operation) {
+    ReentrantLock lock = lockFor(libKey);
+    if (lock.isHeldByCurrentThread()) {
+      lock.lock();
+      return lock;
+    }
+    boolean acquired;
+    try {
+      acquired = lock.tryLock(LOCK_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException ie) {
+      Thread.currentThread().interrupt();
+      throw new Pkcs11LibraryException(
+          Pkcs11Errors.CARD_BUSY_CODE,
+          "Akıllı kart beklenirken işlem kesildi (işlem: " + operation + ").",
+          ie);
+    }
+    if (!acquired) {
+      throw new Pkcs11LibraryException(
+          Pkcs11Errors.CARD_BUSY_CODE,
+          "Akıllı kart başka bir işlem tarafından kullanılıyor; "
+              + TimeUnit.MILLISECONDS.toSeconds(LOCK_TIMEOUT_MILLIS)
+              + " sn içinde serbest kalmadı (işlem: "
+              + operation
+              + ", lib: "
+              + libKey
+              + "). Önceki işlem bitince tekrar deneyin.",
+          null);
+    }
+    return lock;
+  }
+
+  private static void recordSessionLoss(String operation, String libKey, String ckr, int attempt) {
+    SESSION_LOSS_EVENTS.incrementAndGet();
+    lastSessionLoss = Instant.now() + " " + operation + " " + (ckr == null ? "?" : ckr);
+    log.warn(
+        "PKCS#11 oturumu kayboldu ({}) — işlem='{}', deneme {}/{}, lib={}. {}",
+        ckr,
+        operation,
+        attempt,
+        MAX_ATTEMPTS,
+        libKey,
+        attempt < MAX_ATTEMPTS
+            ? (attempt + 1 == MAX_ATTEMPTS
+                ? "Sürücü yeniden başlatılıp tekrar denenecek."
+                : "Taze oturumla tekrar denenecek.")
+            : "Kurtarma denemeleri tükendi.");
+  }
+
+  private static void pause(long millis) {
+    try {
+      Thread.sleep(millis);
+    } catch (InterruptedException ie) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  /**
+   * Kütüphanenin PKCS#11 modülünü düşürüp ({@code C_Finalize}, yalnız sahiplik bizdeyse) cache'ten
+   * çıkarır; sonraki {@link #moduleFor} taze {@code C_Initialize} yapar. Yalnız kütüphane kilidi
+   * tutulurken çağrılır — başka bir thread aynı modülü kullanıyor olamaz.
+   */
+  private static void resetModule(String libKey, String operation) {
+    synchronized (IaikPkcs11Signer.class) {
+      ModuleEntry me = MODULE_CACHE.remove(libKey);
+      if (me == null) {
+        return;
+      }
+      MODULE_RESETS.incrementAndGet();
+      log.warn(
+          "PKCS#11 sürücüsü yeniden başlatılıyor (C_Finalize + C_Initialize) — işlem='{}', lib={},"
+              + " sahiplik={}.",
+          operation,
+          libKey,
+          me.owned ? "agent" : "paylaşımlı");
+      if (me.owned) {
+        try {
+          me.module.finalize(null);
+        } catch (Throwable t) {
+          log.debug("C_Finalize uyarısı (lib={}): {}", libKey, t.getMessage());
+        }
+      }
+    }
+  }
+
+  /* ====================================================================== */
+  /* Slot keşfi                                                              */
+  /* ====================================================================== */
+
+  /**
+   * İçinde token bulunan tüm slot'ların {@code slotID}'leri. Token yoksa boş dizi.
+   *
+   * @throws Pkcs11LibraryException kütüphane yüklenemez / initialize edilemezse
+   */
+  public static long[] tokenPresentSlotIds(Path libraryPath) {
+    requireLib(libraryPath);
+    String key = libraryPath.toString();
+    ReentrantLock lock = acquireLock(key, "slot listesi");
+    try {
+      Slot[] slots;
+      try {
+        slots = moduleFor(libraryPath).module.getSlotList(true);
+      } catch (PKCS11Exception e) {
+        throw new Pkcs11LibraryException(
+            "C_GetSlotList başarısız (" + libraryPath + "): " + e.getMessage(), e);
+      }
+      if (slots == null) {
+        return new long[0];
+      }
+      long[] ids = new long[slots.length];
+      for (int i = 0; i < slots.length; i++) {
+        ids[i] = slots[i].getSlotID();
+      }
+      return ids;
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /**
+   * Kütüphanede token-present en az bir slot var mı? Kart tipi keşfinde (L3 modül probe) "bu sürücü
+   * takılı kartı görüyor mu?" sorusu için. Hiçbir hata fırlatmaz — yanlış vendor kütüphanesinin
+   * yüklenememesi ({@code UnsatisfiedLinkError} dahil) {@code false} demektir.
+   */
+  public static boolean hasTokenPresent(Path libraryPath) {
+    if (libraryPath == null) {
+      return false;
+    }
+    try {
+      return tokenPresentSlotIds(libraryPath).length > 0;
+    } catch (Throwable t) {
+      log.debug(
+          "Token-present kontrolü başarısız (lib={}): {}",
+          libraryPath,
+          t.getClass().getSimpleName() + ": " + t.getMessage());
+      return false;
+    }
+  }
+
+  /**
+   * İçinde <b>token (kart) takılı</b> olan ilk slot'un PKCS#11 {@code slotID}'sini döndürür. {@link
+   * #open}'ın izlediği "ilk token-present slot" mantığıyla birebir aynıdır. Best-effort: native lib
+   * yüklenemez, modül init edilemez veya slot okunamazsa boş döner.
+   */
+  public static OptionalLong findTokenPresentSlotId(Path libraryPath) {
     return findTokenPresentSlotId(libraryPath, null);
   }
 
   /**
-   * {@link #findTokenPresentSlotId(java.nio.file.Path)} ile aynı; ek olarak seçilen PC/SC okuyucu
-   * adını ({@code terminalName}) alır. Aynı kütüphanede birden çok token-present slot varsa (iki
-   * gerçek kart) açıklaması okuyucu adıyla eşleşen slot'un {@code slotID}'sini döndürür; eşleşme
-   * yoksa ilk token-present slot'a düşülür. Böylece hem "boş sanal okuyucu slot 0'ı kapıyor" (tek
-   * kart) hem de "iki gerçek kart" senaryosu doğru kartı seçer.
-   *
-   * @param libraryPath PKCS#11 kütüphane yolu ({@code null} ise boş döner)
-   * @param terminalName kullanıcının seçtiği PC/SC okuyucu adı ({@code null}/boş ise ilk
-   *     token-present slot)
-   * @return seçilen slot'un {@code slotID}'si; tespit edilemezse {@link OptionalLong#empty()}
+   * {@link #findTokenPresentSlotId(Path)} ile aynı; ek olarak seçilen PC/SC okuyucu adını ({@code
+   * terminalName}) alır. Aynı kütüphanede birden çok token-present slot varsa (iki gerçek kart)
+   * açıklaması okuyucu adıyla eşleşen slot'un {@code slotID}'sini döndürür; eşleşme yoksa ilk
+   * token-present slot'a düşülür. Boş sanal okuyucular ({@code getSlotList(true)}) zaten elenir.
    */
-  public static OptionalLong findTokenPresentSlotId(
-      java.nio.file.Path libraryPath, String terminalName) {
+  public static OptionalLong findTokenPresentSlotId(Path libraryPath, String terminalName) {
     if (libraryPath == null) {
       return OptionalLong.empty();
     }
     try {
-      ModuleEntry entry = openOrGetModule(libraryPath.toString());
-      Slot[] slots = entry.module.getSlotList(true); // tokenPresent=true → boş okuyucular elenir
-      if (slots == null || slots.length == 0) {
+      String key = libraryPath.toString();
+      ReentrantLock lock = acquireLock(key, "slot tespiti");
+      try {
+        Slot[] slots = moduleFor(libraryPath).module.getSlotList(true);
+        if (slots == null || slots.length == 0) {
+          log.debug("Token-present slot bulunamadı (lib={}).", libraryPath);
+          return OptionalLong.empty();
+        }
+        long slotId = selectSlot(slots, terminalName, libraryPath).getSlotID();
         log.debug(
-            "Token-present slot bulunamadı (lib={}); slot satırsız config'e düşülecek.",
-            libraryPath);
-        return OptionalLong.empty();
+            "Token-present slot tespit edildi (lib={}): slotID={} ({} aday slot).",
+            libraryPath,
+            slotId,
+            slots.length);
+        return OptionalLong.of(slotId);
+      } finally {
+        lock.unlock();
       }
-      long slotId = selectSlot(slots, terminalName, libraryPath).getSlotID();
-      log.debug(
-          "Token-present slot tespit edildi (lib={}): slotID={} ({} aday slot).",
-          libraryPath,
-          slotId,
-          slots.length);
-      return OptionalLong.of(slotId);
     } catch (Throwable t) {
-      // UnsatisfiedLinkError / PKCS11Exception / IOException dahil her şeyi yut. Slot tespiti
-      // yalnızca SunPKCS11'i doğru okuyucuya yönlendirmek için bir iyileştirmedir; başarısızsa
-      // çağıran slot satırsız config ile (eski davranış) güvenle devam eder.
       log.debug(
-          "Token-present slot tespiti başarısız (lib={}): {} — slot satırsız config'e düşülecek.",
+          "Token-present slot tespiti başarısız (lib={}): {}",
           libraryPath,
           t.getClass().getSimpleName() + ": " + t.getMessage());
       return OptionalLong.empty();
@@ -368,18 +677,88 @@ public final class IaikPkcs11Signer implements AutoCloseable {
   }
 
   /**
+   * Verilen kütüphanedeki token-present slot'lar arasından açıklaması ({@code
+   * SlotInfo.getSlotDescription()}, PC/SC okuyucu adı) {@code terminalName} ile eşleşen slot'un
+   * {@code slotID}'sini döndürür. <b>Yalnız kesin eşleşmede</b> dolu döner; {@code terminalName}
+   * boşsa, eşleşme yoksa veya native katman patlarsa {@link OptionalLong#empty()} döner.
+   *
+   * <p>Sertifika listeleme ({@link Pkcs11PublicCertificateReader}) gibi "ya doğru karta daralt ya
+   * da olduğu gibi bırak" semantiği isteyen akışlar için. (İmza yolu eşleşme yoksa ilk
+   * token-present slot'a düşer — bkz. {@link #selectSlot}; listeleme ise eşleşme yoksa tüm slotları
+   * okumaya devam eder, kullanıcının kartını gizlememek için.)
+   */
+  public static OptionalLong matchSlotIdByTerminal(Path libraryPath, String terminalName) {
+    if (libraryPath == null || terminalName == null || terminalName.trim().isEmpty()) {
+      return OptionalLong.empty();
+    }
+    try {
+      String key = libraryPath.toString();
+      ReentrantLock lock = acquireLock(key, "slot eşleme");
+      try {
+        Slot[] slots = moduleFor(libraryPath).module.getSlotList(true);
+        if (slots == null || slots.length == 0) {
+          return OptionalLong.empty();
+        }
+        Slot matched = matchSlot(slots, terminalName);
+        if (matched == null) {
+          log.debug(
+              "matchSlotIdByTerminal: terminalName='{}' hiçbir slot açıklamasıyla eşleşmedi"
+                  + " ({} aday slot, lib={}).",
+              terminalName,
+              slots.length,
+              libraryPath);
+          return OptionalLong.empty();
+        }
+        log.debug(
+            "matchSlotIdByTerminal: terminalName='{}' → slotID={} (lib={}).",
+            terminalName,
+            matched.getSlotID(),
+            libraryPath);
+        return OptionalLong.of(matched.getSlotID());
+      } finally {
+        lock.unlock();
+      }
+    } catch (Throwable t) {
+      log.debug(
+          "matchSlotIdByTerminal başarısız (lib={}): {}",
+          libraryPath,
+          t.getClass().getSimpleName() + ": " + t.getMessage());
+      return OptionalLong.empty();
+    }
+  }
+
+  private static Slot[] tokenPresentSlots(ModuleEntry entry, Path libraryPath) {
+    Slot[] slots;
+    try {
+      slots = entry.module.getSlotList(true);
+    } catch (PKCS11Exception p11e) {
+      throw new Pkcs11LibraryException(
+          "C_GetSlotList başarısız (" + libraryPath + "): " + p11e.getMessage(), p11e);
+    }
+    if (slots == null || slots.length == 0) {
+      throw new SmartCardException("PKCS#11 kütüphanesi için takılı token yok: " + libraryPath);
+    }
+    for (Slot s : slots) {
+      // Etiket / CKA_LABEL UTF-8 çözülsün (Türkçe karakterli alias'lar listeleme ile imza arasında
+      // aynı kalmalı). xipki varsayılanı zaten true; açıkça sabitliyoruz.
+      s.setUseUtf8Encoding(true);
+    }
+    return slots;
+  }
+
+  /**
    * Token-present slot listesinden imza için kullanılacak slot'u seçer.
    *
    * <ul>
-   *   <li>{@code terminalName} verilmemişse veya tek slot varsa → {@code slots[0]} (eski davranış;
-   *       boş sanal okuyucular {@code getSlotList(true)} tarafından zaten elenmiştir).
+   *   <li>{@code terminalName} verilmemişse veya tek slot varsa → {@code slots[0]} (boş sanal
+   *       okuyucular {@code getSlotList(true)} tarafından zaten elenmiştir).
    *   <li>{@code terminalName} verilmiş ve birden çok token-present slot varsa (iki gerçek kart) →
    *       {@code SlotInfo.getSlotDescription()} (PKCS#11 v2.40 §3.2: PC/SC tabanlı kütüphanelerde
    *       okuyucu adıdır) seçilen okuyucu adıyla eşleşen slot. Eşleşme yoksa {@code slots[0]}'a
    *       düşülür ve uyarı loglanır (yanlış kart riski operatöre görünür olsun diye).
    * </ul>
    */
-  private static Slot selectSlot(Slot[] slots, String terminalName, java.nio.file.Path libForLog) {
+  private static Slot selectSlot(Slot[] slots, String terminalName, Path libForLog) {
     if (terminalName != null && !terminalName.trim().isEmpty() && slots.length > 1) {
       Slot matched = matchSlot(slots, terminalName);
       if (matched != null) {
@@ -402,56 +781,8 @@ public final class IaikPkcs11Signer implements AutoCloseable {
   }
 
   /**
-   * Verilen kütüphanedeki token-present slot'lar arasından açıklaması ({@code
-   * SlotInfo.getSlotDescription()}, PC/SC okuyucu adı) {@code terminalName} ile eşleşen slot'un
-   * {@code slotID}'sini döndürür. <b>Yalnız kesin eşleşmede</b> dolu döner; {@code terminalName}
-   * boşsa, eşleşme yoksa veya native katman patlarsa {@link OptionalLong#empty()} döner.
-   *
-   * <p>Sertifika listeleme ({@link Pkcs11PublicCertificateReader}) gibi "ya doğru karta daralt ya
-   * da olduğu gibi bırak" semantiği isteyen akışlar için. (İmza yolu eşleşme yoksa ilk
-   * token-present slot'a düşer — bkz. {@link #selectSlot}; listeleme ise eşleşme yoksa tüm slotları
-   * okumaya devam eder, kullanıcının kartını gizlememek için.)
-   */
-  public static OptionalLong matchSlotIdByTerminal(
-      java.nio.file.Path libraryPath, String terminalName) {
-    if (libraryPath == null || terminalName == null || terminalName.trim().isEmpty()) {
-      return OptionalLong.empty();
-    }
-    try {
-      ModuleEntry entry = openOrGetModule(libraryPath.toString());
-      Slot[] slots = entry.module.getSlotList(true);
-      if (slots == null || slots.length == 0) {
-        return OptionalLong.empty();
-      }
-      Slot matched = matchSlot(slots, terminalName);
-      if (matched == null) {
-        log.debug(
-            "matchSlotIdByTerminal: terminalName='{}' hiçbir slot açıklamasıyla eşleşmedi"
-                + " ({} aday slot, lib={}).",
-            terminalName,
-            slots.length,
-            libraryPath);
-        return OptionalLong.empty();
-      }
-      log.debug(
-          "matchSlotIdByTerminal: terminalName='{}' → slotID={} (lib={}).",
-          terminalName,
-          matched.getSlotID(),
-          libraryPath);
-      return OptionalLong.of(matched.getSlotID());
-    } catch (Throwable t) {
-      log.debug(
-          "matchSlotIdByTerminal başarısız (lib={}): {}",
-          libraryPath,
-          t.getClass().getSimpleName() + ": " + t.getMessage());
-      return OptionalLong.empty();
-    }
-  }
-
-  /**
    * Slot dizisinden açıklaması {@code terminalName} ile eşleşeni bulur (normalize: trim + tek
-   * boşluk + küçük harf; tam/contains iki yönlü). Eşleşme yoksa {@code null}. Loglama yapmaz;
-   * çağıran kendi bağlamına göre info/warn/debug loglar.
+   * boşluk + küçük harf; tam/contains iki yönlü). Eşleşme yoksa {@code null}.
    */
   private static Slot matchSlot(Slot[] slots, String terminalName) {
     if (slots == null || terminalName == null || terminalName.trim().isEmpty()) {
@@ -483,6 +814,160 @@ public final class IaikPkcs11Signer implements AutoCloseable {
     return s.trim().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
   }
 
+  /* ====================================================================== */
+  /* Oturum / login                                                          */
+  /* ====================================================================== */
+
+  private static Session openSession(Slot slot, boolean preferReadWrite, Path libraryPath) {
+    Session s;
+    try {
+      try {
+        s = slot.getToken().openSession(preferReadWrite);
+      } catch (PKCS11Exception e) {
+        if (!preferReadWrite || e.getErrorCode() != CKR_TOKEN_WRITE_PROTECTED) {
+          throw e;
+        }
+        log.debug("Token yazmaya kapalı; R/O oturuma düşülüyor (lib={}).", libraryPath);
+        s = slot.getToken().openSession(false);
+      }
+    } catch (PKCS11Exception e) {
+      if (e.getErrorCode() == CKR_SESSION_COUNT) {
+        throw new Pkcs11LibraryException(
+            Pkcs11Errors.SESSION_LIMIT_CODE,
+            "Kartın oturum tablosu dolu (CKR_SESSION_COUNT). Kartı aynı anda kullanan başka bir"
+                + " uygulamayı kapatın veya kartı çıkarıp takın.",
+            e);
+      }
+      throw Pkcs11Errors.toException(e, "C_OpenSession");
+    }
+    OPEN_SESSIONS.incrementAndGet();
+    SESSIONS_OPENED.incrementAndGet();
+    return s;
+  }
+
+  private static void closeSessionQuietly(Session s) {
+    if (s == null) {
+      return;
+    }
+    try {
+      s.closeSession();
+    } catch (Throwable t) {
+      log.debug("C_CloseSession uyarısı: {}", t.getMessage());
+    } finally {
+      OPEN_SESSIONS.decrementAndGet();
+    }
+  }
+
+  private static void login(Session session, String pin) {
+    // Boş PIN → NULL_PTR (PKCS#11 §5.6: korumalı kimlik doğrulama yolu / pinpad okuyucu).
+    char[] pinChars = (pin == null || pin.isEmpty()) ? null : pin.toCharArray();
+    try {
+      try {
+        session.login(CKU_USER, pinChars);
+      } catch (PKCS11Exception e) {
+        if (e.getErrorCode() != CKR_USER_ALREADY_LOGGED_IN) {
+          throw e;
+        }
+        // Uygulama-düzeyi login state'i önceki bir işlemden asılı kalmış. PIN'i gerçekten
+        // doğrulamadan "geçerli" demek yanlış olur: logout + login.
+        log.info("C_Login → CKR_USER_ALREADY_LOGGED_IN; PIN doğrulaması için logout + login.");
+        try {
+          session.logout();
+        } catch (PKCS11Exception ignore) {
+          // logout başarısızsa ikinci login yine ALREADY_LOGGED_IN döner; aşağıda tolere edilir.
+        }
+        try {
+          session.login(CKU_USER, pinChars);
+        } catch (PKCS11Exception e2) {
+          if (e2.getErrorCode() != CKR_USER_ALREADY_LOGGED_IN) {
+            throw e2;
+          }
+          log.warn("Sürücü logout sonrası da CKR_USER_ALREADY_LOGGED_IN döndü; devam ediliyor.");
+        }
+      }
+    } catch (PKCS11Exception e) {
+      throw Pkcs11Errors.toException(e, "C_Login");
+    } finally {
+      if (pinChars != null) {
+        Arrays.fill(pinChars, '\0');
+      }
+    }
+  }
+
+  /* ====================================================================== */
+  /* Token bilgisi / mekanizmalar                                            */
+  /* ====================================================================== */
+
+  public long getSlotId() {
+    return slot.getSlotID();
+  }
+
+  /** {@code C_GetTokenInfo}; okunamazsa {@code null}. */
+  public TokenDetails tokenDetails() {
+    ensureOpen();
+    try {
+      return TokenDetails.of(slot.getToken().getTokenInfo());
+    } catch (Throwable t) {
+      log.debug("C_GetTokenInfo başarısız (lib={}): {}", libKey, t.getMessage());
+      return null;
+    }
+  }
+
+  /**
+   * {@code C_GetMechanismList}. Sürücü listeyi veremezse boş dizi (xipki hatayı yutar); çağıran boş
+   * listeyi "bilinmiyor" olarak yorumlamalıdır.
+   */
+  public long[] mechanismList() {
+    ensureOpen();
+    if (mechanismCache == null) {
+      long[] list;
+      try {
+        list = slot.getToken().getMechanismList();
+      } catch (Throwable t) {
+        log.debug("C_GetMechanismList başarısız (lib={}): {}", libKey, t.getMessage());
+        list = null;
+      }
+      mechanismCache = list == null ? new long[0] : list;
+    }
+    return mechanismCache.clone();
+  }
+
+  /** {@code C_GetMechanismInfo}; okunamazsa {@code null}. */
+  public MechanismInfo mechanismInfo(long ckm) {
+    ensureOpen();
+    try {
+      return slot.getToken().getMechanismInfo(ckm);
+    } catch (Throwable t) {
+      return null;
+    }
+  }
+
+  /* ====================================================================== */
+  /* Sertifika / anahtar                                                     */
+  /* ====================================================================== */
+
+  /**
+   * Karttaki tüm X.509 sertifikalarını okur. Alias: {@code CKA_LABEL} → {@code CKA_ID} (hex, küçük
+   * harf) → {@code "cert-<handle>"}. Login gerektirmez ({@link #openPublic} oturumunda çalışır).
+   */
+  public List<TokenCertificate> readCertificates() {
+    ensureOpen();
+    List<CertEntry> entries = scanCertificates(certificateFactory());
+    List<TokenCertificate> out = new ArrayList<TokenCertificate>(entries.size());
+    for (CertEntry e : entries) {
+      String alias;
+      if (e.label != null) {
+        alias = e.label;
+      } else if (e.idHex != null) {
+        alias = e.idHex.toLowerCase(Locale.ROOT);
+      } else {
+        alias = "cert-" + Long.toHexString(e.handle);
+      }
+      out.add(new TokenCertificate(alias, e.certificate));
+    }
+    return out;
+  }
+
   /**
    * Karttaki tüm X.509 sertifikalarını tarar; identifier ile eşleşeni döner. Identifier sırası:
    *
@@ -494,7 +979,8 @@ public final class IaikPkcs11Signer implements AutoCloseable {
    * </ol>
    *
    * <p>Cert bulunduktan sonra aynı CKA_ID üzerindeki private key'ler {@code CKA_KEY_TYPE} (cert
-   * public key tipine eşle) + {@code CKA_SIGN=TRUE} filtreleriyle ayrıştırılır.
+   * public key tipine eşle) + {@code CKA_SIGN=TRUE} filtreleriyle ayrıştırılır. Zincir, kartta
+   * bulunan üst sertifikalarla (issuer DN + imza doğrulaması) tamamlanır.
    *
    * @throws CertificateLookupException eşleşen cert yoksa veya imza-yetkili key yoksa
    */
@@ -502,9 +988,7 @@ public final class IaikPkcs11Signer implements AutoCloseable {
     if (identifier == null || identifier.trim().isEmpty()) {
       throw new IllegalArgumentException("identifier boş olamaz.");
     }
-    if (closed) {
-      throw new IllegalStateException("IaikPkcs11Signer kapalı.");
-    }
+    ensureOpen();
     String trimmed = identifier.trim();
     String normalisedHex =
         trimmed.replaceAll("\\s+", "").replaceFirst("^0x", "").toUpperCase(Locale.ROOT);
@@ -515,15 +999,7 @@ public final class IaikPkcs11Signer implements AutoCloseable {
       asBigInt = null;
     }
 
-    CertificateFactory cf;
-    try {
-      cf = CertificateFactory.getInstance("X.509");
-    } catch (CertificateException e) {
-      throw new CertificateLookupException(
-          "X.509 CertificateFactory bulunamadı: " + e.getMessage(), e);
-    }
-
-    List<CertEntry> certs = scanCertificates(cf);
+    List<CertEntry> certs = scanCertificates(certificateFactory());
     if (certs.isEmpty()) {
       throw new CertificateLookupException("Kartta CKO_CERTIFICATE nesnesi yok.");
     }
@@ -563,42 +1039,220 @@ public final class IaikPkcs11Signer implements AutoCloseable {
 
     return new NativeSigningKey(
         match.certificate,
-        Arrays.<X509Certificate>asList(match.certificate),
+        buildTokenChain(match.certificate, certs),
         privateKeyHandle,
         expectedKeyType);
   }
 
+  /* ====================================================================== */
+  /* İmza                                                                    */
+  /* ====================================================================== */
+
   /**
-   * {@code C_SignInit(mech, keyHandle) + C_Sign(data)}. Parametre-siz mekanizmalar (CKM_RSA_PKCS,
-   * CKM_ECDSA, CKM_SHA256_RSA_PKCS, ...) için doğrudan; PSS / OAEP gibi parametreli mekanizmalar
-   * gerektiğinde {@link Mechanism} ctor'ının {@link org.xipki.pkcs11.wrapper.params.CkParams}
-   * overload'u kullanılmalı.
+   * {@code C_SignInit(mech, keyHandle) + C_Sign(data)} — tek parça. Parametre-siz mekanizmalar
+   * (CKM_RSA_PKCS, CKM_ECDSA, CKM_SHA256_RSA_PKCS, ...) için.
    *
-   * @return ham PKCS#11 imza byte'ları (RSASSA-PKCS#1 v1.5 için DER kodlanmamış, ECDSA için R||S
-   *     fixed-width concat)
+   * @return ham PKCS#11 imza byte'ları (RSASSA-PKCS#1 v1.5 imza bloğu; ECDSA için R||S fixed-width
+   *     concat)
    */
   public byte[] sign(NativeSigningKey key, long pkcs11Mechanism, byte[] data) {
-    if (closed) {
-      throw new IllegalStateException("IaikPkcs11Signer kapalı.");
+    ensureOpen();
+    if (key == null) {
+      throw new IllegalArgumentException("key null olamaz.");
     }
-    if (key == null) throw new IllegalArgumentException("key null olamaz.");
-    if (data == null) throw new IllegalArgumentException("data null olamaz.");
+    if (data == null) {
+      throw new IllegalArgumentException("data null olamaz.");
+    }
     try {
-      return token.sign(new Mechanism(pkcs11Mechanism), key.privateKeyHandle, data);
-    } catch (TokenException te) {
+      byte[] sig = session.signSingle(new Mechanism(pkcs11Mechanism), key.privateKeyHandle, data);
+      if (sig == null || sig.length == 0) {
+        throw new Pkcs11LibraryException(
+            "C_Sign boş imza döndürdü (mech=" + mechanismName(pkcs11Mechanism) + ").");
+      }
+      return sig;
+    } catch (PKCS11Exception e) {
       throw new Pkcs11LibraryException(
-          "C_Sign başarısız (mech=0x" + Long.toHexString(pkcs11Mechanism) + "): " + te.getMessage(),
-          te);
+          "C_Sign başarısız (mech=" + mechanismName(pkcs11Mechanism) + "): " + e.getMessage(), e);
+    }
+  }
+
+  /**
+   * {@code data}'yı {@code digestJca} ile imzalar ve kartın desteklediği en uygun mekanizmayı
+   * seçer:
+   *
+   * <ol>
+   *   <li>Ham mekanizma ({@code CKM_RSA_PKCS} + DigestInfo / {@code CKM_ECDSA} + hash) listede
+   *       varsa veya liste okunamıyorsa: digest yazılımda, tek {@code C_Sign}. AKİS / SafeSign
+   *       raw-only firmware'lerinin bilinen tek çalışan yolu.
+   *   <li>Kart ham mekanizmayı reddederse ({@code CKR_MECHANISM_INVALID}, {@code
+   *       CKR_FUNCTION_NOT_SUPPORTED}, ...) ve birleşik mekanizma ({@code CKM_SHA256_RSA_PKCS},
+   *       {@code CKM_ECDSA_SHA384}, ...) mevcutsa ona geçilir (veri tek parça verilir).
+   *   <li>Liste yalnız birleşik mekanizmayı içeriyorsa doğrudan o kullanılır.
+   * </ol>
+   *
+   * @param digestJca {@code SHA-224 | SHA-256 | SHA-384 | SHA-512}
+   * @return ham imza (RSA PKCS#1 v1.5 blok / ECDSA R||S) + kullanılan mekanizma
+   */
+  public SignatureResult signData(NativeSigningKey key, String digestJca, byte[] data) {
+    ensureOpen();
+    if (key == null) {
+      throw new IllegalArgumentException("key null olamaz.");
+    }
+    if (data == null) {
+      throw new IllegalArgumentException("data null olamaz.");
+    }
+    boolean ec = key.isEc();
+    long raw = ec ? CKM_ECDSA : CKM_RSA_PKCS;
+    long hashed = hashedMechanism(ec, digestJca);
+    long[] mechs = mechanismList();
+    boolean listKnown = mechs.length > 0;
+    boolean rawListed = contains(mechs, raw);
+    boolean hashedListed = hashed >= 0 && contains(mechs, hashed);
+
+    if (rawListed || !listKnown || !hashedListed) {
+      byte[] hash = digest(digestJca, data);
+      byte[] rawInput = ec ? hash : rsaDigestInfo(hash, digestJca);
+      try {
+        return new SignatureResult(sign(key, raw, rawInput), raw);
+      } catch (Pkcs11LibraryException e) {
+        boolean hashedPossible = hashed >= 0 && (hashedListed || !listKnown);
+        if (!hashedPossible || !isMechanismRejected(e)) {
+          throw e;
+        }
+        log.info(
+            "Kart ham mekanizmayı reddetti ({}); birleşik mekanizmaya geçiliyor ({}).",
+            Pkcs11Errors.extractCkrCode(e),
+            mechanismName(hashed));
+      }
+    }
+    return new SignatureResult(sign(key, hashed, data), hashed);
+  }
+
+  private static boolean isMechanismRejected(Throwable t) {
+    String ckr = Pkcs11Errors.extractCkrCode(t);
+    if (ckr == null) {
+      return false;
+    }
+    return ckr.equals(PKCS11Constants.ckrCodeToName(CKR_MECHANISM_INVALID))
+        || ckr.equals(PKCS11Constants.ckrCodeToName(CKR_MECHANISM_PARAM_INVALID))
+        || ckr.equals(PKCS11Constants.ckrCodeToName(CKR_FUNCTION_NOT_SUPPORTED))
+        || ckr.equals(PKCS11Constants.ckrCodeToName(CKR_KEY_FUNCTION_NOT_PERMITTED));
+  }
+
+  private static long hashedMechanism(boolean ec, String digestJca) {
+    String alg = digestJca == null ? "" : digestJca.toUpperCase(Locale.ROOT);
+    switch (alg) {
+      case "SHA-224":
+        return ec ? CKM_ECDSA_SHA224 : CKM_SHA224_RSA_PKCS;
+      case "SHA-256":
+        return ec ? CKM_ECDSA_SHA256 : CKM_SHA256_RSA_PKCS;
+      case "SHA-384":
+        return ec ? CKM_ECDSA_SHA384 : CKM_SHA384_RSA_PKCS;
+      case "SHA-512":
+        return ec ? CKM_ECDSA_SHA512 : CKM_SHA512_RSA_PKCS;
+      default:
+        return -1L;
+    }
+  }
+
+  private static byte[] digest(String digestJca, byte[] data) {
+    try {
+      return MessageDigest.getInstance(digestJca).digest(data);
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalArgumentException("Desteklenmeyen digest algoritması: " + digestJca, e);
+    }
+  }
+
+  /** {@code CKM_*} kodunun sembolik adı (log / tanılama). */
+  public static String mechanismName(long ckm) {
+    return Pkcs11Mechanisms.nameOf(ckm);
+  }
+
+  /**
+   * EMSA-PKCS1-v1_5 (RFC 8017 §9.2) için DigestInfo (DER) prefix'ini hash byte'larının başına
+   * ekler. {@code CKM_RSA_PKCS} ham PKCS#1 v1.5 padding yapar ama DigestInfo encoding'ini bizden
+   * bekler. SHA-224 / SHA-256 / SHA-384 / SHA-512 destekli.
+   */
+  public static byte[] rsaDigestInfo(byte[] hash, String digestJca) {
+    if (hash == null) {
+      throw new IllegalArgumentException("hash null olamaz.");
+    }
+    String alg = digestJca == null ? "" : digestJca.toUpperCase(Locale.ROOT);
+    byte oidLast;
+    int expectedLen;
+    switch (alg) {
+      case "SHA-224":
+        oidLast = 0x04;
+        expectedLen = 28;
+        break;
+      case "SHA-256":
+        oidLast = 0x01;
+        expectedLen = 32;
+        break;
+      case "SHA-384":
+        oidLast = 0x02;
+        expectedLen = 48;
+        break;
+      case "SHA-512":
+        oidLast = 0x03;
+        expectedLen = 64;
+        break;
+      default:
+        throw new IllegalArgumentException(
+            "Desteklenmeyen RSA DigestInfo algoritması: " + digestJca);
+    }
+    if (hash.length != expectedLen) {
+      throw new IllegalArgumentException(
+          digestJca + " hash uzunluğu " + expectedLen + " olmalı, gelen: " + hash.length);
+    }
+    // SEQUENCE { SEQUENCE { OID 2.16.840.1.101.3.4.2.x, NULL }, OCTET STRING hash }
+    byte[] prefix =
+        new byte[] {
+          0x30,
+          (byte) (0x11 + expectedLen),
+          0x30,
+          0x0d,
+          0x06,
+          0x09,
+          0x60,
+          (byte) 0x86,
+          0x48,
+          0x01,
+          0x65,
+          0x03,
+          0x04,
+          0x02,
+          oidLast,
+          0x05,
+          0x00,
+          0x04,
+          (byte) expectedLen
+        };
+    byte[] out = new byte[prefix.length + hash.length];
+    System.arraycopy(prefix, 0, out, 0, prefix.length);
+    System.arraycopy(hash, 0, out, prefix.length, hash.length);
+    return out;
+  }
+
+  /* ====================================================================== */
+  /* Nesne tarama yardımcıları                                               */
+  /* ====================================================================== */
+
+  private static CertificateFactory certificateFactory() {
+    try {
+      return CertificateFactory.getInstance("X.509");
+    } catch (CertificateException e) {
+      throw new CertificateLookupException(
+          "X.509 CertificateFactory bulunamadı: " + e.getMessage(), e);
     }
   }
 
   private List<CertEntry> scanCertificates(CertificateFactory cf) {
-    AttributeVector template = AttributeVector.newX509Certificate();
     long[] handles;
     try {
-      handles = token.findObjects(template, MAX_OBJECT_LIST);
-    } catch (TokenException te) {
-      throw new Pkcs11LibraryException("C_FindObjects (cert) başarısız: " + te.getMessage(), te);
+      handles = session.findObjectsSingle(AttributeVector.newX509Certificate(), MAX_OBJECT_LIST);
+    } catch (PKCS11Exception e) {
+      throw new Pkcs11LibraryException("C_FindObjects (cert) başarısız: " + e.getMessage(), e);
     }
     if (handles == null || handles.length == 0) {
       return new ArrayList<CertEntry>();
@@ -613,45 +1267,76 @@ public final class IaikPkcs11Signer implements AutoCloseable {
     return result;
   }
 
+  /**
+   * Sertifika nesnesinin {@code CKA_LABEL / CKA_ID / CKA_VALUE} değerlerini okur. Bazı sürücüler
+   * birleşik {@code C_GetAttributeValue}'da tek attribute eksikse tüm çağrıyı reddeder; o durumda
+   * attribute'lar tek tek okunur.
+   */
   private CertEntry readCertEntry(long handle, CertificateFactory cf) {
+    String label = null;
+    byte[] idBytes = null;
+    byte[] derValue = null;
     try {
-      AttributeVector attrs = token.getAttrValues(handle, CKA_LABEL, CKA_ID, CKA_VALUE);
-      String label = trimToNull(attrs.label());
-      byte[] idBytes = attrs.id();
-      byte[] derValue = attrs.value();
-      if (derValue == null || derValue.length == 0) {
-        return null;
+      AttributeVector attrs = session.getAttrValues(handle, CKA_LABEL, CKA_ID, CKA_VALUE);
+      label = trimToNull(attrs.label());
+      idBytes = attrs.id();
+      derValue = attrs.value();
+    } catch (PKCS11Exception combined) {
+      if (Pkcs11Errors.isSessionLoss(combined)) {
+        throw new Pkcs11LibraryException(
+            "C_GetAttributeValue (cert) başarısız: " + combined.getMessage(), combined);
       }
+      derValue = readByteAttr(handle, CKA_VALUE);
+      try {
+        label = trimToNull(session.getAttrValues(handle, CKA_LABEL).label());
+      } catch (PKCS11Exception ignore) {
+        // CKA_LABEL opsiyonel — alias CKA_ID / handle'a düşer.
+      }
+      idBytes = readByteAttr(handle, CKA_ID);
+    }
+    if (derValue == null || derValue.length == 0) {
+      return null;
+    }
+    try {
       X509Certificate cert =
           (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(derValue));
       return new CertEntry(handle, label, idBytes, toHex(idBytes), cert);
-    } catch (TokenException | CertificateException e) {
-      log.debug("Cert objesi okunamadı (handle={}): {}", handle, e.getMessage());
+    } catch (CertificateException e) {
+      log.debug("Cert objesi parse edilemedi (handle={}): {}", handle, e.getMessage());
+      return null;
+    }
+  }
+
+  private byte[] readByteAttr(long handle, long attr) {
+    try {
+      AttributeVector v = session.getAttrValues(handle, attr);
+      return v == null ? null : v.getByteArrayAttrValue(attr);
+    } catch (PKCS11Exception e) {
+      log.debug(
+          "Attribute okunamadı (handle={}, attr=0x{}): {}",
+          handle,
+          Long.toHexString(attr),
+          e.getMessage());
       return null;
     }
   }
 
   private long locatePrivateKey(byte[] certIdBytes, String certLabel, long expectedKeyType) {
-    // Önce CKA_ID match'iyle private key tarayalım — IAIK template-filter ile native side daraltır.
+    // Önce CKA_ID match'iyle private key tara — template-filter native tarafta daraltır.
     AttributeVector keyTemplate = AttributeVector.newPrivateKey();
     if (certIdBytes != null && certIdBytes.length > 0) {
       keyTemplate.id(certIdBytes);
     }
     long[] handles;
     try {
-      handles = token.findObjects(keyTemplate, MAX_OBJECT_LIST);
-    } catch (TokenException te) {
-      throw new Pkcs11LibraryException(
-          "C_FindObjects (private key) başarısız: " + te.getMessage(), te);
-    }
-    if (handles == null || handles.length == 0) {
-      // Filtreleyince eşleşme olmadıysa: template'i gevşetip cert label'a düş
-      try {
-        handles = token.findObjects(AttributeVector.newPrivateKey(), MAX_OBJECT_LIST);
-      } catch (TokenException te) {
-        throw new Pkcs11LibraryException(
-            "C_FindObjects (private key, fallback) başarısız: " + te.getMessage(), te);
+      handles = session.findObjectsSingle(keyTemplate, MAX_OBJECT_LIST);
+      if (handles == null || handles.length == 0) {
+        // Filtreleyince eşleşme olmadıysa: template'i gevşetip cert label'a düş
+        handles = session.findObjectsSingle(AttributeVector.newPrivateKey(), MAX_OBJECT_LIST);
       }
+    } catch (PKCS11Exception e) {
+      throw new Pkcs11LibraryException(
+          "C_FindObjects (private key) başarısız: " + e.getMessage(), e);
     }
     if (handles == null || handles.length == 0) {
       throw new CertificateLookupException("Kartta CKO_PRIVATE_KEY nesnesi yok.");
@@ -686,8 +1371,8 @@ public final class IaikPkcs11Signer implements AutoCloseable {
               + " (key_type uyumlu).");
       return firstAnyMatch;
     }
-    // Cert ile eşleşmeyen hiçbir private key yok: rastgele bir handle dönmek yerine
-    // hata fırlat. Dual-key (SIGN0+SIGN1) kartlarda yanlış anahtarla imza üretme riski.
+    // Cert ile eşleşen hiçbir private key yok: rastgele bir handle dönmek yerine hata fırlat.
+    // Dual-key (SIGN0+SIGN1) kartlarda yanlış anahtarla imza üretme riski.
     throw new CertificateLookupException(
         "Sertifika ile eşleşen (CKA_ID/CKA_LABEL) imzalanabilir private key bulunamadı."
             + " Karttaki anahtar/sertifika eşlemini (CKA_ID) kontrol edin.");
@@ -697,39 +1382,104 @@ public final class IaikPkcs11Signer implements AutoCloseable {
     KeyAttrs ka = new KeyAttrs();
     try {
       AttributeVector attrs =
-          token.getAttrValues(handle, CKA_LABEL, CKA_ID, CKA_KEY_TYPE, CKA_SIGN);
+          session.getAttrValues(handle, CKA_LABEL, CKA_ID, CKA_KEY_TYPE, CKA_SIGN);
       ka.label = trimToNull(attrs.label());
       ka.id = attrs.id();
       Long kt = attrs.keyType();
       ka.keyType = kt == null ? -1L : kt;
       Boolean sign = attrs.sign();
       ka.sign = sign != null && sign;
-    } catch (TokenException e) {
+    } catch (PKCS11Exception e) {
+      if (Pkcs11Errors.isSessionLoss(e)) {
+        throw new Pkcs11LibraryException(
+            "C_GetAttributeValue (private key) başarısız: " + e.getMessage(), e);
+      }
       log.debug("Private key attr okuma hata (handle={}): {}", handle, e.getMessage());
     }
     return ka;
   }
 
+  /**
+   * Leaf sertifikadan başlayıp kartta bulunan üst sertifikalarla (subject == issuer ve imza
+   * doğrulaması) zinciri kurar. SunPKCS11 {@code KeyStore.getCertificateChain} ile aynı davranış;
+   * eksik halkalar {@link io.mersel.dss.agent.api.services.certificate.CertificateChainBuilder}
+   * tarafından AIA ile tamamlanır.
+   */
+  static List<X509Certificate> buildTokenChain(X509Certificate leaf, List<CertEntry> pool) {
+    List<X509Certificate> chain = new ArrayList<X509Certificate>();
+    chain.add(leaf);
+    X509Certificate cur = leaf;
+    for (int depth = 0; depth < MAX_CHAIN_DEPTH; depth++) {
+      if (cur.getIssuerX500Principal().equals(cur.getSubjectX500Principal())) {
+        break; // self-signed kök
+      }
+      X509Certificate issuer = null;
+      for (CertEntry candidate : pool) {
+        X509Certificate c = candidate.certificate;
+        if (chain.contains(c)
+            || !c.getSubjectX500Principal().equals(cur.getIssuerX500Principal())) {
+          continue;
+        }
+        try {
+          cur.verify(c.getPublicKey());
+          issuer = c;
+          break;
+        } catch (Exception ignore) {
+          // aynı DN'li ama imzalamayan sertifika — sıradakine bak
+        }
+      }
+      if (issuer == null) {
+        break;
+      }
+      chain.add(issuer);
+      cur = issuer;
+    }
+    return Collections.unmodifiableList(chain);
+  }
+
   private static long expectedKeyType(X509Certificate cert) {
-    if (cert == null) return -1L;
+    if (cert == null) {
+      return -1L;
+    }
     String algo = cert.getPublicKey().getAlgorithm();
-    if (algo == null) return -1L;
+    if (algo == null) {
+      return -1L;
+    }
     String up = algo.toUpperCase(Locale.ROOT);
-    if (up.contains("EC")) return CKK_EC;
-    if (up.contains("RSA")) return CKK_RSA;
+    if (up.contains("EC")) {
+      return CKK_EC;
+    }
+    if (up.contains("RSA")) {
+      return CKK_RSA;
+    }
     return -1L;
   }
 
+  private static boolean contains(long[] arr, long v) {
+    for (long x : arr) {
+      if (x == v) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private static String trimToNull(String s) {
-    if (s == null) return null;
+    if (s == null) {
+      return null;
+    }
     String t = s.trim();
     return t.isEmpty() ? null : t;
   }
 
   private static String toHex(byte[] data) {
-    if (data == null || data.length == 0) return null;
+    if (data == null || data.length == 0) {
+      return null;
+    }
     StringBuilder sb = new StringBuilder(data.length * 2);
-    for (byte b : data) sb.append(String.format(Locale.ROOT, "%02X", b & 0xFF));
+    for (byte b : data) {
+      sb.append(String.format(Locale.ROOT, "%02X", b & 0xFF));
+    }
     return sb.toString();
   }
 
@@ -739,6 +1489,34 @@ public final class IaikPkcs11Signer implements AutoCloseable {
       return toHex(md.digest(cert.getEncoded()));
     } catch (Exception e) {
       return null;
+    }
+  }
+
+  private void ensureOpen() {
+    if (closed) {
+      throw new IllegalStateException("IaikPkcs11Signer kapalı.");
+    }
+  }
+
+  private static void requireLib(Path libraryPath) {
+    if (libraryPath == null) {
+      throw new IllegalArgumentException("libraryPath null olamaz.");
+    }
+  }
+
+  /* ====================================================================== */
+  /* Modül init                                                              */
+  /* ====================================================================== */
+
+  private static ModuleEntry moduleFor(Path libraryPath) {
+    try {
+      return openOrGetModule(libraryPath.toString());
+    } catch (IOException ioe) {
+      throw new Pkcs11LibraryException(
+          "PKCS#11 kütüphanesi açılamadı (" + libraryPath + "): " + ioe.getMessage(), ioe);
+    } catch (PKCS11Exception p11e) {
+      throw new Pkcs11LibraryException(
+          "PKCS#11 modülü initialize edilemedi (" + libraryPath + "): " + p11e.getMessage(), p11e);
     }
   }
 
@@ -757,15 +1535,15 @@ public final class IaikPkcs11Signer implements AutoCloseable {
 
   /**
    * Aynı PKCS#11 kütüphanesi için process içinde yalnızca <b>tek bir</b> {@code C_Initialize}
-   * çağrısı yapılabilir (PKCS#11 v2.40 §11.4 — process-global state, ref-count yok). Agent'ta
-   * sertifika listeleme ({@link Pkcs11PublicCertificateReader}) ve xades4j imza akışı SunPKCS11
-   * üzerinden, IAIK fallback yolu xipki üzerinden init eder; iki katman aynı .dylib'i paylaşır. Bu
-   * enum, hangi yolun ALREADY_INITIALIZED'i no-op olarak ele alacağını anlamlandırmak için.
+   * çağrısı yapılabilir (PKCS#11 v2.40 §11.4 — process-global state, ref-count yok). Agent artık
+   * kartla yalnız bu sınıf üzerinden konuşur; yine de kütüphane aynı process'te başka bir bileşen
+   * (ör. aynı JVM'de çalışan üçüncü parti kod) tarafından init edilmiş olabilir. Bu enum, {@code
+   * CKR_CRYPTOKI_ALREADY_INITIALIZED}'in no-op olarak ele alındığı durumu ayırt eder.
    *
    * <ol>
    *   <li>{@link #FRESH} — bu çağrıda Cryptoki'yi <b>biz</b> başlattık, finalize sahipliği bizde.
-   *   <li>{@link #SHARED} — kütüphane başka bir bileşen (genellikle SunPKCS11) tarafından önceden
-   *       init edilmiş; biz finalize çağırmamalıyız (paylaşımlı state korunur).
+   *   <li>{@link #SHARED} — kütüphane başka bir bileşen tarafından önceden init edilmiş; biz
+   *       finalize çağırmamalıyız (paylaşımlı state korunur).
    * </ol>
    */
   enum InitOwnership {
@@ -786,17 +1564,12 @@ public final class IaikPkcs11Signer implements AutoCloseable {
    *   module.initialize() ALREADY_INITIALIZED → SHARED no-op       (singleThreaded=FALSE)
    *   module.initialize() ARGS_BAD           → NULL-args fallback (singleThreaded=TRUE)
    *   NULL-args OK                           → FRESH success
-   *   NULL-args ALREADY_INITIALIZED          → SHARED no-op       (sahada en sık vaka)
+   *   NULL-args ALREADY_INITIALIZED          → SHARED no-op
    *   diğer CKR_*                            → caller'a propagate
    * </pre>
    *
-   * <p>Trade-off: NULL-args = PKCS#11 spec §5.4 gereği kütüphane thread-unsafe sayılır; çağıran
-   * {@link PKCS11Token} pool'unu {@code numSessions=1}'e indirir. Akıllı kart donanımı zaten
-   * paralel oturum kaldırmaz, görünür performans kaybı yok.
-   *
-   * <p>Server projesinde {@code IaikPkcs11Module#initializeIdempotent} kalıbı tek-init varsayımıyla
-   * yazılmıştır (HSM tarafında SunPKCS11 yok); agent hibrit yapı için bu yolda ek olarak NULL-args
-   * + ALREADY_INITIALIZED kombinasyonunu da ele almak zorundayız.
+   * <p>NULL-args = PKCS#11 spec §5.4 gereği kütüphane thread-unsafe sayılır; kütüphane başına kilit
+   * ({@link #execute}) zaten tüm çağrıları seri hale getirir.
    */
   private static InitOutcome initializeIdempotent(
       PKCS11Module module, boolean forceNullInitArgs, String libPath) throws PKCS11Exception {
@@ -816,13 +1589,11 @@ public final class IaikPkcs11Signer implements AutoCloseable {
       if (code == PKCS11Constants.CKR_CRYPTOKI_ALREADY_INITIALIZED) {
         log.info(
             "PKCS#11 modülü önceden initialize edilmiş ({}); paylaşımlı Cryptoki state"
-                + " kullanılıyor (genelde aynı process'te SunPKCS11 ilk init'i yaptı). close()"
-                + " üzerinde finalize çağrılmayacak.",
+                + " kullanılıyor. Finalize çağrılmayacak.",
             libPath);
         // Standart yol başarısız oldu ama Cryptoki canlı; xipki vendor behaviours / moduleInfo
-        // henüz set edilmedi (initialize() patlamadan tamamlayamadı). Reflection ile populate
-        // edelim — yoksa initVendor.conf eşleşmesi yapılmayacak ve EC point fix gibi
-        // vendor-behaviour'lar sessizce devre dışı kalacak.
+        // henüz set edilmedi. Reflection ile populate edelim — yoksa vendor.conf eşleşmesi
+        // yapılmayacak ve EC point fix gibi vendor-behaviour'lar sessizce devre dışı kalacak.
         try {
           populateModuleInfoAndVendor(module);
         } catch (Exception populateFail) {
@@ -835,10 +1606,7 @@ public final class IaikPkcs11Signer implements AutoCloseable {
       if (code == PKCS11Constants.CKR_ARGUMENTS_BAD) {
         // AKİS macOS / Linux sürücüsünün klasik bug'ı: standart
         // C_Initialize(CK_C_INITIALIZE_ARGS{flags=CKF_OS_LOCKING_OK}) reddedilir; yalnız
-        // C_Initialize(NULL) kabul edilir. Kütüphane bu noktada Cryptoki'yi henüz init
-        // etmemiş olabilir (yarı yolda red), VEYA SunPKCS11 önceden init etmiş olabilir
-        // (AKIS args-bad'i state-ten bağımsız olarak fail-fast yapar). NULL-args yolu her
-        // iki vakayı da deterministik şekilde çözer.
+        // C_Initialize(NULL) kabul edilir.
         log.warn(
             "Standart C_Initialize CKR_ARGUMENTS_BAD ile reddedildi (genellikle TÜBİTAK AKİS"
                 + " macOS/Linux sürücüsü, lib={}). NULL-args fallback deneniyor.",
@@ -855,17 +1623,9 @@ public final class IaikPkcs11Signer implements AutoCloseable {
    * {@code PKCS11Implementation.C_Initialize(null, true)} çağrısını doğrudan yapar. Ardından {@code
    * moduleInfo} ve {@code initVendor()} adımlarını best-effort reflection ile çalıştırır.
    *
-   * <p><b>{@code CKR_CRYPTOKI_ALREADY_INITIALIZED} kontratı:</b> bu method NULL-args yolunda
-   * ALREADY_INITIALIZED'i bir hata olarak değil, "Cryptoki state başka bir bileşen tarafından
-   * kuruldu, biz finalize çağırmamalıyız" sinyali olarak ele alır ve {@link InitOwnership#SHARED}
-   * döner. Hibrit agent (SunPKCS11 + xipki aynı .dylib üzerinde) için yegane stabil davranış; aksi
-   * halde sertifika listeleme ardından gelen IAIK fallback yolu AKİS macOS/Linux'ta her zaman
-   * patlardı.
-   *
    * @return {@link InitOwnership#FRESH} biz {@code C_Initialize}'i çağırıp başarıyla döndüğümüzde;
    *     {@link InitOwnership#SHARED} kütüphane zaten init edilmişse.
-   * @throws PKCS11Exception ALREADY_INITIALIZED dışındaki herhangi bir CKR_* kodu için — bu durumda
-   *     agent toplam imza akışını başlatamaz, üst katman operatöre uygun remediation mesajı verir.
+   * @throws PKCS11Exception ALREADY_INITIALIZED dışındaki herhangi bir CKR_* kodu için
    */
   private static InitOwnership initializeWithNullArgs(PKCS11Module module, String libPath)
       throws PKCS11Exception {
@@ -914,8 +1674,7 @@ public final class IaikPkcs11Signer implements AutoCloseable {
     }
 
     // ownership = FRESH veya SHARED — her iki vakada da xipki'nin moduleInfo + vendor
-    // behaviours map'ini reflection ile populate ediyoruz; SHARED yolunda bu adım atlanırsa
-    // findObjects EC kartlarda yanlış davranabilir (vendor.conf vendor behaviours devre dışı).
+    // behaviours map'ini reflection ile populate ediyoruz.
     populateModuleInfoAndVendor(module);
     return ownership;
   }
@@ -926,12 +1685,9 @@ public final class IaikPkcs11Signer implements AutoCloseable {
    * io.mersel.dss.agent.api.services.keystore.IaikPkcs11SignerInitTest}) için.
    *
    * <ul>
-   *   <li>{@code CKR_CRYPTOKI_ALREADY_INITIALIZED} → {@link InitOwnership#SHARED} (no-op başarı,
-   *       Cryptoki başka bileşen tarafından init edilmiş, finalize çağrılmayacak).
-   *   <li>Diğer {@code CKR_*} → high-level xipki {@link PKCS11Exception} olarak yeniden fırlat
-   *       (caller {@link Pkcs11LibraryException}'a sarıp operatöre raporlar).
-   *   <li>IAIK PKCS11Exception olmayan cause → {@link IllegalStateException} (programlama hatası;
-   *       ipkcs11wrapper sürüm uyumsuzluğu).
+   *   <li>{@code CKR_CRYPTOKI_ALREADY_INITIALIZED} → {@link InitOwnership#SHARED} (no-op başarı).
+   *   <li>Diğer {@code CKR_*} → high-level xipki {@link PKCS11Exception} olarak yeniden fırlat.
+   *   <li>IAIK PKCS11Exception olmayan cause → {@link IllegalStateException}.
    * </ul>
    */
   static InitOwnership classifyNativeInitFailure(Throwable cause, String libPath)
@@ -939,19 +1695,12 @@ public final class IaikPkcs11Signer implements AutoCloseable {
     if (cause instanceof iaik.pkcs.pkcs11.wrapper.PKCS11Exception) {
       long iaikCode = ((iaik.pkcs.pkcs11.wrapper.PKCS11Exception) cause).getErrorCode();
       if (iaikCode == PKCS11Constants.CKR_CRYPTOKI_ALREADY_INITIALIZED) {
-        // Sahada en sık vaka: SunPKCS11 (cert listeleme veya xades4j) önce init'i başardı.
-        // Bunu hata olarak işlersek IAIK fallback hiçbir zaman çalışmaz — halbuki tam olarak
-        // Cryptoki canlı olduğu için bu yola geliyoruz. SHARED ownership ile devam edip
-        // downstream çağrılar (C_OpenSession, C_FindObjects, C_Sign) zaten paylaşımlı state
-        // üzerinden çalışır.
         log.info(
             "NULL-args C_Initialize → CKR_CRYPTOKI_ALREADY_INITIALIZED (lib={}); paylaşımlı"
-                + " Cryptoki state kullanılıyor, finalize çağrılmayacak. Hibrit"
-                + " SunPKCS11+xipki yapısında beklenen davranış.",
+                + " Cryptoki state kullanılıyor, finalize çağrılmayacak.",
             libPath);
         return InitOwnership.SHARED;
       }
-      // Diğer CKR_* — gerçek init başarısızlığı; high-level xipki exception'a sar.
       throw new PKCS11Exception(iaikCode);
     }
     throw new IllegalStateException("Beklenmedik native C_Initialize hatası", cause);
@@ -959,18 +1708,8 @@ public final class IaikPkcs11Signer implements AutoCloseable {
 
   /**
    * xipki {@link PKCS11Module#initialize()} başarılı olunca otomatik yapılan iki adımı reflection
-   * ile dışarıdan tekrarlar:
-   *
-   * <ol>
-   *   <li>{@code C_GetInfo()} → {@code moduleInfo} field'ını set et (initVendor + getInfo() her
-   *       ikisi için gerekli).
-   *   <li>{@code initVendor()} private metodunu çağır (vendor.conf eşleşmesi → vendor behaviours
-   *       map populate).
-   * </ol>
-   *
-   * <p>Hem fresh-NULL-args hem ALREADY_INITIALIZED yollarında çağrılır. Best-effort: hata
-   * fırlatmaz, yalnız debug-loglar — vendor behaviours yokluğu RSA/ECDSA imzalama akışını bozmaz,
-   * sadece SM2 / Edwards / Montgomery gibi nadir EC eğrilerinde fallback davranışı eksik kalır.
+   * ile dışarıdan tekrarlar: {@code C_GetInfo()} → {@code moduleInfo}, ardından {@code
+   * initVendor()}. Best-effort: hata fırlatmaz.
    */
   private static void populateModuleInfoAndVendor(PKCS11Module module) {
     Object pkcs11Impl;
@@ -998,8 +1737,6 @@ public final class IaikPkcs11Signer implements AutoCloseable {
       moduleInfoField.setAccessible(true);
       moduleInfoField.set(module, moduleInfo);
     } catch (Exception e) {
-      // moduleInfo populate başarısızlığı RSA/ECDSA akışını bozmaz; vendor.conf eşleşmesi
-      // için kritik ama xipki sürümleri arası kırılma ihtimaline karşı görünür kıl.
       log.warn(
           "moduleInfo best-effort populate başarısız (vendor behaviours devre dışı kalabilir):"
               + " {}",
@@ -1010,64 +1747,53 @@ public final class IaikPkcs11Signer implements AutoCloseable {
       initVendor.setAccessible(true);
       initVendor.invoke(module);
     } catch (Exception e) {
-      // initVendor başarısızlığı SM2/Edwards gibi nadir EC eğrileri için fallback'i etkiler;
-      // ana RSA/ECDSA yolu çalışır ama yine bir kez warn ile görünür kılnması tanı kolaylığı
-      // sağlar.
       log.warn("initVendor best-effort çağrı başarısız: {}", e.toString());
     }
   }
 
-  private static RuntimeException mapLoginFailure(Throwable cause) {
-    Pkcs11Errors.Outcome outcome = Pkcs11Errors.classify(cause);
-    switch (outcome.getKind()) {
-      case PIN_INCORRECT:
-      case PIN_LOCKED:
-      case PIN_EXPIRED:
-      case PIN_INVALID_FORMAT:
-        return new Pkcs11AuthException(
-            outcome.getErrorCode(),
-            outcome.getMessage(),
-            cause,
-            outcome.getPkcs11Code(),
-            outcome.isLocked(),
-            outcome.getAttemptsRemainingHint());
-      case DEVICE_REMOVED:
-        return new Pkcs11LibraryException(
-            "PKCS#11 cihaz hatası (" + outcome.getPkcs11Code() + "): " + outcome.getMessage(),
-            cause);
-      case SESSION_BUSY:
-        return new Pkcs11LibraryException("PKCS#11 oturumu meşgul: " + outcome.getMessage(), cause);
-      default:
-        return new Pkcs11LibraryException(
-            "PKCS11Token açılamadı (C_Login dahil): "
-                + (cause.getMessage() == null
-                    ? cause.getClass().getSimpleName()
-                    : cause.getMessage()),
-            cause);
-    }
+  /* ====================================================================== */
+  /* Tanılama                                                                */
+  /* ====================================================================== */
+
+  /** Şu an açık (kapatılmamış) PKCS#11 oturumu sayısı — tüm kütüphaneler. Sağlıklıda 0. */
+  public static int openSessionCount() {
+    return OPEN_SESSIONS.get();
   }
 
-  @Override
-  public void close() {
-    if (closed) return;
-    closed = true;
-    try {
-      token.closeAllSessions();
-    } catch (Throwable t) {
-      log.debug("PKCS11Token.closeAllSessions uyarısı: {}", t.getMessage());
+  /**
+   * Destek paketi ve {@code /smartcard/diagnostics} için PKCS#11 katmanı özeti: açık oturum sayısı
+   * (boşta 0 olmalı), toplam açılan oturum, oturum kaybı / kurtarma / sürücü yeniden başlatma
+   * sayaçları ve yüklü kütüphaneler.
+   */
+  public static Map<String, Object> diagnosticsSnapshot() {
+    Map<String, Object> m = new LinkedHashMap<String, Object>();
+    m.put("backend", "iaik-pkcs11 (org.xipki:ipkcs11wrapper)");
+    m.put("openSessions", OPEN_SESSIONS.get());
+    m.put("sessionsOpenedTotal", SESSIONS_OPENED.get());
+    m.put("sessionLossEvents", SESSION_LOSS_EVENTS.get());
+    m.put("sessionLossRecovered", SESSION_LOSS_RECOVERED.get());
+    m.put("sessionLossUnrecovered", SESSION_LOSS_UNRECOVERED.get());
+    m.put("moduleResets", MODULE_RESETS.get());
+    m.put("lastSessionLoss", lastSessionLoss);
+    m.put("lockTimeoutSeconds", TimeUnit.MILLISECONDS.toSeconds(LOCK_TIMEOUT_MILLIS));
+    List<Map<String, Object>> libs = new ArrayList<Map<String, Object>>();
+    for (Map.Entry<String, ModuleEntry> e : MODULE_CACHE.entrySet()) {
+      Map<String, Object> lib = new LinkedHashMap<String, Object>();
+      lib.put("library", e.getKey());
+      lib.put("ownedInit", e.getValue().owned);
+      lib.put("nullInitArgs", e.getValue().singleThreaded);
+      ReentrantLock lock = LIB_LOCKS.get(e.getKey());
+      lib.put("busy", lock != null && lock.isLocked());
+      lib.put("waiting", lock == null ? 0 : lock.getQueueLength());
+      libs.add(lib);
     }
-    // Module finalize JVM shutdown hook'ta toplu — burada ÇAĞIRMA, başka thread'lerin aktif
-    // session'larını koparırız.
+    m.put("libraries", libs);
+    return m;
   }
 
   /* ----------------------------- value objects ---------------------------- */
 
-  /**
-   * Native imza akışında seçilmiş cert + private key handle taşıyıcısı.
-   *
-   * <p>{@code Pkcs11NativeSigner} dönüş tipiyle bilerek aynı isim — XadesService gibi çağıran
-   * sınıflar reflection backend'inden IAIK backend'ine geçerken sadece import değiştirir.
-   */
+  /** Native imza akışında seçilmiş cert + private key handle taşıyıcısı. */
   public static final class NativeSigningKey {
     private final X509Certificate certificate;
     private final List<X509Certificate> chain;
@@ -1089,6 +1815,7 @@ public final class IaikPkcs11Signer implements AutoCloseable {
       return certificate;
     }
 
+    /** Leaf + kartta bulunan üst sertifikalar (leaf ilk). */
     public List<X509Certificate> getCertificateChain() {
       return chain;
     }
@@ -1110,7 +1837,126 @@ public final class IaikPkcs11Signer implements AutoCloseable {
     }
   }
 
-  private static final class CertEntry {
+  /** {@link #signData} sonucu: ham imza + kartın kullandığı mekanizma. */
+  public static final class SignatureResult {
+    private final byte[] signature;
+    private final long mechanism;
+
+    SignatureResult(byte[] signature, long mechanism) {
+      this.signature = signature;
+      this.mechanism = mechanism;
+    }
+
+    public byte[] getSignature() {
+      return signature;
+    }
+
+    public long getMechanism() {
+      return mechanism;
+    }
+
+    public String getMechanismName() {
+      return mechanismName(mechanism);
+    }
+  }
+
+  /** {@code C_GetTokenInfo} özeti (JSON dostu). Okunamayan sayaçlar {@code null}. */
+  public static final class TokenDetails {
+    private final String label;
+    private final String manufacturerId;
+    private final String model;
+    private final String serialNumber;
+    private final String firmwareVersion;
+    private final String hardwareVersion;
+    private final Long sessionCount;
+    private final Long maxSessionCount;
+
+    public TokenDetails(
+        String label,
+        String manufacturerId,
+        String model,
+        String serialNumber,
+        String firmwareVersion,
+        String hardwareVersion,
+        Long sessionCount,
+        Long maxSessionCount) {
+      this.label = label;
+      this.manufacturerId = manufacturerId;
+      this.model = model;
+      this.serialNumber = serialNumber;
+      this.firmwareVersion = firmwareVersion;
+      this.hardwareVersion = hardwareVersion;
+      this.sessionCount = sessionCount;
+      this.maxSessionCount = maxSessionCount;
+    }
+
+    static TokenDetails of(TokenInfo ti) {
+      if (ti == null) {
+        return null;
+      }
+      return new TokenDetails(
+          trimToNull(ti.getLabel()),
+          trimToNull(ti.getManufacturerID()),
+          trimToNull(ti.getModel()),
+          trimToNull(ti.getSerialNumber()),
+          version(ti.getFirmwareVersion()),
+          version(ti.getHardwareVersion()),
+          counter(ti.getSessionCount()),
+          counter(ti.getMaxSessionCount()));
+    }
+
+    private static String version(Version v) {
+      if (v == null) {
+        return null;
+      }
+      return (v.getMajor() & 0xFF) + "." + (v.getMinor() & 0xFF);
+    }
+
+    /**
+     * {@code CK_UNAVAILABLE_INFORMATION} (~0, 32-bit sürücülerde 0xFFFFFFFF) ve {@code
+     * CK_EFFECTIVELY_INFINITE} (0, yalnız max için anlamlı) → {@code null}.
+     */
+    private static Long counter(long v) {
+      if (v < 0 || v == 0xFFFFFFFFL) {
+        return null;
+      }
+      return v;
+    }
+
+    public String getLabel() {
+      return label;
+    }
+
+    public String getManufacturerId() {
+      return manufacturerId;
+    }
+
+    public String getModel() {
+      return model;
+    }
+
+    public String getSerialNumber() {
+      return serialNumber;
+    }
+
+    public String getFirmwareVersion() {
+      return firmwareVersion;
+    }
+
+    public String getHardwareVersion() {
+      return hardwareVersion;
+    }
+
+    public Long getSessionCount() {
+      return sessionCount;
+    }
+
+    public Long getMaxSessionCount() {
+      return maxSessionCount != null && maxSessionCount == 0L ? null : maxSessionCount;
+    }
+  }
+
+  static final class CertEntry {
     final long handle;
     final String label;
     final byte[] idBytes;
@@ -1134,11 +1980,7 @@ public final class IaikPkcs11Signer implements AutoCloseable {
     boolean sign;
   }
 
-  /**
-   * Lib path başına {@link PKCS11Module} cache değeri: sahiplik + thread modu bilgisini taşır.
-   * NULL-args fallback'i alındıysa {@code singleThreaded=true}; bu sayede {@link PKCS11Token}
-   * pool'u {@code numSessions=1}'e iner.
-   */
+  /** Lib path başına {@link PKCS11Module} cache değeri: sahiplik + init modu bilgisini taşır. */
   private static final class ModuleEntry {
     final PKCS11Module module;
     final boolean owned;
@@ -1151,7 +1993,7 @@ public final class IaikPkcs11Signer implements AutoCloseable {
     }
   }
 
-  /** {@link #initializeIdempotent} sonucu — server projesindeki adaşıyla aynı şekilde. */
+  /** {@link #initializeIdempotent} sonucu. */
   private static final class InitOutcome {
     final boolean owned;
     final boolean singleThreaded;
@@ -1160,47 +2002,5 @@ public final class IaikPkcs11Signer implements AutoCloseable {
       this.owned = owned;
       this.singleThreaded = singleThreaded;
     }
-  }
-
-  /**
-   * SunPKCS11'in bilinen patolojilerinden birini cause zincirinde tespit eder. Bu metot dispatch
-   * katmanı (XadesService.signXmlDocument) tarafından "xades4j yolu başarısız → IAIK fallback'e
-   * düş" kararı için kullanılır. Tetiklenen pattern'lar:
-   *
-   * <ol>
-   *   <li><b>CKA_ID collision</b>: NES Bulut / Kamu SM dual-key (SIGN0 + SIGN1) kartlarında JDK 1.8
-   *       {@code P11KeyStore.mapPrivateKeys()} → {@code KeyStoreException: invalid KeyStore state:
-   *       found N private keys sharing CKA_ID 0x...}. JDK 9+'da relaxed; 1.8'de fix yok.
-   *   <li><b>{@code CKR_USER_NOT_LOGGED_IN}</b>: AKİS / SafeSign / bazı Kamu SM sürücüleri
-   *       SunPKCS11'in app-wide login state'ini session-scoped uygular. {@code KeyStore.load}
-   *       açtığı P11Session login olur, {@code Signature.initSign} yeni session açtığında login
-   *       state devredilmez, {@code C_SignInit} → {@code CKR_USER_NOT_LOGGED_IN}. {@code
-   *       AuthProvider.login()} explicit çağrısı bile bu sürücülerde devamlı çözüm getirmiyor; tek
-   *       pratik yol SunPKCS11'i atlayıp IAIK PKCS#11 wrapper'a düşmek.
-   * </ol>
-   *
-   * <p>Cycle-safe: kendi kendine cause olan exception zincirlerinde sonsuz döngüye girmez.
-   */
-  public static boolean requiresIaikFallback(Throwable t) {
-    if (t == null) return false;
-    return io.mersel.dss.agent.api.exceptions.CauseChainExtractor.anyMatch(
-        t,
-        new java.util.function.Predicate<Throwable>() {
-          @Override
-          public boolean test(Throwable cur) {
-            String msg = cur.getMessage();
-            if (msg == null) return false;
-            String lower = msg.toLowerCase(Locale.ROOT);
-            // CKA_ID collision (JDK 1.8 P11KeyStore.mapPrivateKeys uniqueness check)
-            if (lower.contains("invalid keystore state") && lower.contains("cka_id")) {
-              return true;
-            }
-            if (lower.contains("private keys sharing") && lower.contains("cka_id")) {
-              return true;
-            }
-            // CKR_USER_NOT_LOGGED_IN — AKİS / SafeSign session-scoped login bug'ı
-            return lower.contains("ckr_user_not_logged_in");
-          }
-        });
   }
 }

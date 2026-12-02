@@ -27,6 +27,7 @@
 package io.mersel.dss.agent.api.services.signature;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Path;
@@ -48,8 +49,10 @@ import com.itextpdf.signatures.PdfSigner;
 
 import io.mersel.dss.agent.api.dtos.SignDocumentDto;
 import io.mersel.dss.agent.api.exceptions.SignatureOperationException;
+import io.mersel.dss.agent.api.exceptions.SignerException;
 import io.mersel.dss.agent.api.services.certificate.CertificateChainBuilder;
 import io.mersel.dss.agent.api.services.keystore.BouncyCastleSetup;
+import io.mersel.dss.agent.api.services.keystore.IaikPkcs11Signer;
 import io.mersel.dss.agent.api.services.keystore.Pkcs11Session;
 import io.mersel.dss.agent.api.services.smartcard.SmartCardManager;
 import io.mersel.dss.agent.api.services.virtualtoken.VirtualToken;
@@ -57,7 +60,9 @@ import io.mersel.dss.agent.api.services.virtualtoken.VirtualTokenRegistry;
 
 /**
  * PDF belgelerini PAdES-B (CADES) ile imzalar. iText 7 (PdfSigner) + manuel CMS (BouncyCastle)
- * üzerinden çalışır; akıllı kart erişimi {@link Pkcs11Session} ile yapılır.
+ * üzerinden çalışır. Akıllı kart erişimi doğrudan PKCS#11 ({@link IaikPkcs11Signer}, kütüphane
+ * kilidi + oturum kaybı kurtarması) ile yapılır; sanal PFX kartı yazılım keystore'u ({@link
+ * Pkcs11Session}) kullanır.
  *
  * <h2>Manuel CMS — neden?</h2>
  *
@@ -166,21 +171,95 @@ public class PadesService {
         dto.getCertificateId(),
         Boolean.TRUE.equals(dto.getAppendMode()));
 
-    try (Pkcs11Session session =
-        Pkcs11Session.open(libraryPath, dto.getPin(), dto.getTerminalName())) {
-      signWithSession(session, dto, signedOut);
+    byte[] signed = signOnCard(libraryPath, dto);
+    try {
+      signedOut.write(signed);
+    } catch (IOException e) {
+      throw new SignatureOperationException("İmzalı PDF yazılamadı: " + e.getMessage(), e);
     }
   }
 
   /**
-   * Test-friendly orta seviye uç: çağıran kişi {@link Pkcs11Session}'ı kendisi yönetir ({@link
-   * Pkcs11Session#wrapForTest} ile software keystore de olabilir).
+   * Akıllı kart üzerinde PAdES: tüm iş birimi (oturum aç → login → anahtar/zincir → CMS imza →
+   * kapat) {@link IaikPkcs11Signer#execute} altında çalışır; oturum koparsa baştan tekrar denenir.
+   * Çıktı her denemede ayrı bir buffer'a yazılır, yalnız başarılı denemenin byte'ları döner.
+   */
+  byte[] signOnCard(final Path libraryPath, final SignDocumentDto dto) {
+    BouncyCastleSetup.ensureRegistered();
+    final byte[] pdfBytes = readPdf(dto);
+    return IaikPkcs11Signer.execute(
+        libraryPath,
+        "pades-imza",
+        () -> {
+          try (IaikPkcs11Signer card =
+              IaikPkcs11Signer.open(libraryPath, dto.getPin(), dto.getTerminalName())) {
+            IaikPkcs11Signer.NativeSigningKey key = card.findSigningKey(dto.getCertificateId());
+            X509Certificate[] x509Chain =
+                toX509(chainBuilder.build(key.getCertificateChain().toArray(new Certificate[0])));
+            PadesCmsSigner.SigAlg sigAlg = PadesCmsSigner.SigAlg.forCertificate(x509Chain[0]);
+            ByteArrayOutputStream out = new ByteArrayOutputStream(pdfBytes.length + 16 * 1024);
+            try {
+              signPdf(
+                  pdfBytes,
+                  out,
+                  PadesCmsSigner.onCard(card, key, x509Chain, sigAlg),
+                  x509Chain,
+                  sigAlg,
+                  dto,
+                  "slot=" + card.getSlotId());
+            } catch (Exception e) {
+              throw cardSignFailure(e);
+            }
+            return out.toByteArray();
+          }
+        });
+  }
+
+  /**
+   * Kart yolunda iText / BC katmanları kart hatasını {@code GeneralSecurityException} içine sarar.
+   * Zincirde yapısal bir {@link SignerException} (PIN, oturum kaybı, kart hatası) varsa onu olduğu
+   * gibi yukarı taşır — HTTP hata kodu korunur ve {@link IaikPkcs11Signer#execute} oturum kaybını
+   * tanır; yoksa genel imza hatası üretir.
+   */
+  private static RuntimeException cardSignFailure(Exception e) {
+    Throwable t = e;
+    for (int depth = 0; t != null && depth < 16; depth++, t = t.getCause()) {
+      if (t instanceof SignerException) {
+        return (SignerException) t;
+      }
+    }
+    return new SignatureOperationException("PAdES imzalama başarısız: " + e.getMessage(), e);
+  }
+
+  /**
+   * Yazılım keystore (sanal PFX / test) uç: çağıran {@link Pkcs11Session}'ı kendisi yönetir ({@link
+   * Pkcs11Session#forPkcs12} veya {@link Pkcs11Session#wrapForTest}).
    */
   public void signWithSession(Pkcs11Session session, SignDocumentDto dto, OutputStream signedOut) {
-    // BC zaten Pkcs11Session.open içinde register ediliyor; software wrapForTest yolunda
-    // explicit register gerekiyor (bazı testlerde session.open by-pass ediliyor).
     BouncyCastleSetup.ensureRegistered();
+    byte[] pdfBytes = readPdf(dto);
 
+    String alias = session.resolveAlias(dto.getCertificateId());
+    PrivateKey privateKey = session.getPrivateKey(alias);
+    Certificate[] rawChain = chainBuilder.build(session.getCertificateChain(alias));
+    X509Certificate[] x509Chain = toX509(rawChain);
+    PadesCmsSigner.SigAlg sigAlg = PadesCmsSigner.SigAlg.forCertificate(x509Chain[0]);
+
+    try {
+      signPdf(
+          pdfBytes,
+          signedOut,
+          new PadesCmsSigner(privateKey, x509Chain, session.getProvider().getName(), sigAlg),
+          x509Chain,
+          sigAlg,
+          dto,
+          "alias=" + alias);
+    } catch (Exception e) {
+      throw new SignatureOperationException("PAdES imzalama başarısız: " + e.getMessage(), e);
+    }
+  }
+
+  private static byte[] readPdf(SignDocumentDto dto) {
     byte[] pdfBytes;
     try {
       pdfBytes = dto.getContent().getBytes();
@@ -190,22 +269,28 @@ public class PadesService {
     if (pdfBytes.length == 0) {
       throw new IllegalArgumentException("İmzalanacak PDF boş.");
     }
+    return pdfBytes;
+  }
 
-    String alias = session.resolveAlias(dto.getCertificateId());
-    PrivateKey privateKey = session.getPrivateKey(alias);
-    Certificate[] rawChain = chainBuilder.build(session.getCertificateChain(alias));
-    X509Certificate[] x509Chain = toX509(rawChain);
-
-    PadesCmsSigner.SigAlg sigAlg = PadesCmsSigner.SigAlg.forCertificate(x509Chain[0]);
+  /** DTO'dan görünüm / mod parametrelerini çözer ve {@link #doSign} çağırır. */
+  private void signPdf(
+      byte[] pdfBytes,
+      OutputStream out,
+      PadesCmsSigner cmsSigner,
+      X509Certificate[] x509Chain,
+      PadesCmsSigner.SigAlg sigAlg,
+      SignDocumentDto dto,
+      String keyLabel)
+      throws Exception {
     boolean appendMode = Boolean.TRUE.equals(dto.getAppendMode());
     String reason = resolveReason(dto.getReason());
     String location = resolveLocation(dto.getLocation());
     int estimatedSize = estimateContentsSize(x509Chain.length);
 
     log.debug(
-        "PAdES alias={}, sigAlg={}, chainLen={}, appendMode={}, reason='{}', location='{}',"
+        "PAdES {}, sigAlg={}, chainLen={}, appendMode={}, reason='{}', location='{}',"
             + " estimatedSize={}",
-        alias,
+        keyLabel,
         sigAlg,
         x509Chain.length,
         appendMode,
@@ -213,19 +298,7 @@ public class PadesService {
         location,
         estimatedSize);
 
-    try {
-      doSign(
-          pdfBytes,
-          signedOut,
-          new PadesCmsSigner(privateKey, x509Chain, session.getProvider().getName(), sigAlg),
-          x509Chain[0],
-          reason,
-          location,
-          appendMode,
-          estimatedSize);
-    } catch (Exception e) {
-      throw new SignatureOperationException("PAdES imzalama başarısız: " + e.getMessage(), e);
-    }
+    doSign(pdfBytes, out, cmsSigner, x509Chain[0], reason, location, appendMode, estimatedSize);
   }
 
   /**

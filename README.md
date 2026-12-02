@@ -696,6 +696,34 @@ dönüyorsa sürücü kurulu değildir. Yanıt body'sinde `cardType`,
 sayfası) alanları gelir. Sürücüyü kurup uygulamayı yeniden başlatın. Özel
 konuma kurduysanız `MERSEL_AGENT_EXTRA_LIB_PATH` ile path ekleyebilirsiniz.
 
+### Kart erişimi: `PKCS11_SESSION_LOST`, `PKCS11_CARD_BUSY`, `PKCS11_SESSION_LIMIT`
+
+Agent akıllı karta doğrudan PKCS#11 ile (IAIK / xipki wrapper) erişir; JDK'nın
+SunPKCS11 provider'ı hiçbir akıllı kart akışında kullanılmaz. Her işlem
+(PIN doğrulama, sertifika listeleme, XAdES / karşı imza, PAdES) tek bir oturum
+açar, gerekiyorsa login olur, işini yapar ve oturumu kapatır — oturum sızıntısı
+olmaz. Aynı sürücü üzerindeki işlemler sıraya alınır.
+
+- **Oturum kart / sürücü tarafında düşerse** (`CKR_SESSION_HANDLE_INVALID`,
+  `CKR_SESSION_CLOSED`, `CKR_USER_NOT_LOGGED_IN`, `CKR_CRYPTOKI_NOT_INITIALIZED`)
+  işlem otomatik tekrar denenir: önce taze oturumla, son denemede sürücü
+  yeniden başlatılarak (toplam 3 deneme). PIN hataları **asla** tekrar
+  denenmez (kart kilit sayacı harcanmaz).
+- Tüm denemeler düşerse `503 PKCS11_SESSION_LOST`: kartı çıkarıp takın; sürerse
+  aynı kartı kullanan başka bir uygulamayı (e-imza aracı, tarayıcı eklentisi)
+  kapatın.
+- Kart başka bir istekle meşgulse istek sırada bekler; 120 sn içinde serbest
+  kalmazsa `503 PKCS11_CARD_BUSY`. Süre `PKCS11_LOCK_TIMEOUT_SECONDS` ortam
+  değişkeni veya `-Dpkcs11.lockTimeoutSeconds` ile değiştirilebilir.
+- Kartın oturum tablosu doluysa (`CKR_SESSION_COUNT`) `503 PKCS11_SESSION_LIMIT`.
+- Destek paketindeki `overview.json` → `pkcs11` açık oturum sayısını, oturum
+  kaybı / kurtarma / sürücü reset sayaçlarını ve kilit durumunu gösterir.
+
+Gömülü JRE'li paketler `-Djava.ext.dirs=<runtime>/lib/ext` ile başlar; Java
+6/7 döneminden kalma sistem extension dizinlerindeki (`C:\Windows\Sun\Java\lib\ext`,
+`~/Library/Java/Extensions`, `/Library/Java/Extensions`) eski jar'lar
+(`sunpkcs11.jar`, `bcprov`, ...) agent'a karışmaz.
+
 ### Desteklenen kartlar ve indirme rehberi
 
 | Kart tipi | Üretici / Distribütör | İndirme |

@@ -29,6 +29,8 @@ package io.mersel.dss.agent.api.services.signature;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.math.BigInteger;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.PrivateKey;
@@ -42,7 +44,10 @@ import java.util.List;
 import java.util.Locale;
 
 import org.bouncycastle.asn1.ASN1EncodableVector;
+import org.bouncycastle.asn1.ASN1Encoding;
+import org.bouncycastle.asn1.ASN1Integer;
 import org.bouncycastle.asn1.ASN1ObjectIdentifier;
+import org.bouncycastle.asn1.DERSequence;
 import org.bouncycastle.asn1.DERSet;
 import org.bouncycastle.asn1.cms.Attribute;
 import org.bouncycastle.asn1.cms.AttributeTable;
@@ -63,6 +68,7 @@ import org.bouncycastle.cms.DefaultSignedAttributeTableGenerator;
 import org.bouncycastle.cms.jcajce.JcaSignerInfoGeneratorBuilder;
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.bouncycastle.operator.ContentSigner;
+import org.bouncycastle.operator.DefaultSignatureAlgorithmIdentifierFinder;
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.bouncycastle.operator.jcajce.JcaDigestCalculatorProviderBuilder;
 import org.slf4j.Logger;
@@ -71,6 +77,8 @@ import org.slf4j.LoggerFactory;
 import com.itextpdf.kernel.pdf.PdfDictionary;
 import com.itextpdf.kernel.pdf.PdfName;
 import com.itextpdf.signatures.IExternalSignatureContainer;
+
+import io.mersel.dss.agent.api.services.keystore.IaikPkcs11Signer;
 
 /**
  * PAdES-B-B (CADES) seviyesi PDF imzası için <b>manuel CMS</b> kurucu — iText 7 {@link
@@ -114,14 +122,17 @@ import com.itextpdf.signatures.IExternalSignatureContainer;
  *   <li>EC P-521 → SHA-512 + ECDSA ({@code 1.2.840.10045.4.3.4})
  * </ul>
  *
- * <h2>Provider akışı</h2>
+ * <h2>İmzalayıcı akışı</h2>
  *
- * Akıllı kart {@link PrivateKey} SunPKCS11 provider'ında yaşar; {@link
- * JcaContentSignerBuilder#setProvider(String) provider name} olarak {@code
- * Pkcs11Session.getProvider().getName()} verilir. Digest calculator (signed attributes ve cert hash
- * hesabı) {@code BouncyCastle} provider'ında çalışır — SunPKCS11 bazı kartlarda {@code
- * MessageDigest.getInstance("SHA-256")}'i driver'a delege eder ve gereksiz session açar; BC her
- * ortamda saf yazılım.
+ * <ul>
+ *   <li><b>Akıllı kart</b> ({@link #onCard}): imza, {@link IaikPkcs11Signer#signData} ile doğrudan
+ *       PKCS#11 üzerinden alınır (SunPKCS11 / JCA provider yok). Kartın döndürdüğü ECDSA {@code
+ *       R||S} ham imzası CMS'in beklediği DER {@code SEQUENCE{r, s}} biçimine çevrilir.
+ *   <li><b>Yazılım keystore</b> (PFX / test): {@link JcaContentSignerBuilder} + private key.
+ * </ul>
+ *
+ * Digest calculator (signed attributes ve cert hash hesabı) her iki yolda da {@code BouncyCastle}
+ * provider'ında, saf yazılımla çalışır.
  *
  * <h2>Çıktı</h2>
  *
@@ -142,28 +153,57 @@ final class PadesCmsSigner implements IExternalSignatureContainer {
    */
   private static final String BC_PROVIDER = BouncyCastleProvider.PROVIDER_NAME;
 
-  private final PrivateKey privateKey;
   private final X509Certificate signingCertificate;
   private final List<X509Certificate> certificateChain;
-  private final String signatureProviderName;
+  private final ContentSignerSource contentSignerSource;
 
   /** Digest seçimi: cert public key'e göre çözümlenmiş. */
   private final SigAlg sigAlg;
 
+  /** Yazılım keystore (PFX / test) yolu: imza JCA provider'ındaki private key ile atılır. */
   PadesCmsSigner(
-      PrivateKey privateKey, X509Certificate[] chain, String signatureProviderName, SigAlg sigAlg) {
+      final PrivateKey privateKey,
+      X509Certificate[] chain,
+      final String signatureProviderName,
+      final SigAlg sigAlg) {
+    this(
+        chain,
+        sigAlg,
+        () ->
+            new JcaContentSignerBuilder(sigAlg.jcaSignatureAlgorithm)
+                .setProvider(signatureProviderName)
+                .build(privateKey));
     if (privateKey == null) throw new IllegalArgumentException("privateKey null olamaz");
-    if (chain == null || chain.length == 0) {
-      throw new IllegalArgumentException("certificate chain boş olamaz");
-    }
     if (signatureProviderName == null || signatureProviderName.trim().isEmpty()) {
       throw new IllegalArgumentException("signatureProviderName null/boş olamaz");
     }
-    this.privateKey = privateKey;
+  }
+
+  private PadesCmsSigner(X509Certificate[] chain, SigAlg sigAlg, ContentSignerSource source) {
+    if (chain == null || chain.length == 0) {
+      throw new IllegalArgumentException("certificate chain boş olamaz");
+    }
+    if (sigAlg == null) {
+      throw new IllegalArgumentException("sigAlg null olamaz");
+    }
     this.signingCertificate = chain[0];
     this.certificateChain = new ArrayList<>(Arrays.asList(chain));
-    this.signatureProviderName = signatureProviderName;
     this.sigAlg = sigAlg;
+    this.contentSignerSource = source;
+  }
+
+  /**
+   * Akıllı kart yolu: imza {@code card} üzerinden (açık + login olmuş IAIK oturumu) alınır. Kart
+   * oturumu {@link #sign(InputStream)} süresince açık kalmalıdır.
+   */
+  static PadesCmsSigner onCard(
+      IaikPkcs11Signer card,
+      IaikPkcs11Signer.NativeSigningKey key,
+      X509Certificate[] chain,
+      SigAlg sigAlg) {
+    if (card == null) throw new IllegalArgumentException("card null olamaz");
+    if (key == null) throw new IllegalArgumentException("key null olamaz");
+    return new PadesCmsSigner(chain, sigAlg, () -> new CardContentSigner(card, key, sigAlg));
   }
 
   /**
@@ -197,10 +237,7 @@ final class PadesCmsSigner implements IExternalSignatureContainer {
               .setSignedAttributeGenerator(
                   new DefaultSignedAttributeTableGenerator(signedAttrTable));
 
-      ContentSigner contentSigner =
-          new JcaContentSignerBuilder(sigAlg.jcaSignatureAlgorithm)
-              .setProvider(signatureProviderName)
-              .build(privateKey);
+      ContentSigner contentSigner = contentSignerSource.create();
 
       CMSSignedDataGenerator generator = new CMSSignedDataGenerator();
       generator.addSignerInfoGenerator(signerInfoBuilder.build(contentSigner, signingCertificate));
@@ -279,6 +316,106 @@ final class PadesCmsSigner implements IExternalSignatureContainer {
   /* ============================================================== */
   /* Helpers                                                          */
   /* ============================================================== */
+
+  /** {@link ContentSigner} üretici — imza anında (signed attributes hazırken) çağrılır. */
+  @FunctionalInterface
+  private interface ContentSignerSource {
+    ContentSigner create() throws Exception;
+  }
+
+  /**
+   * BC {@link ContentSigner} → IAIK PKCS#11 köprüsü. CMS generator signed-attributes DER'ini {@link
+   * #getOutputStream()}'e yazar; {@link #getSignature()} bu byte'ları kartta imzalatır (mekanizma
+   * seçimi {@link IaikPkcs11Signer#signData} içinde: ham {@code CKM_RSA_PKCS} / {@code CKM_ECDSA}
+   * öncelikli, reddedilirse birleşik mekanizma).
+   *
+   * <p>{@link ContentSigner#getSignature()} checked exception taşıyamaz; kart hataları (oturum
+   * kaybı dahil) {@code RuntimeException} olarak — cause zinciri korunarak — yukarı akar, {@link
+   * IaikPkcs11Signer#execute} kurtarma kararını cause zinciri üzerinden verir.
+   */
+  static final class CardContentSigner implements ContentSigner {
+    private final IaikPkcs11Signer card;
+    private final IaikPkcs11Signer.NativeSigningKey key;
+    private final SigAlg sigAlg;
+    private final AlgorithmIdentifier algorithmIdentifier;
+    private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+
+    CardContentSigner(IaikPkcs11Signer card, IaikPkcs11Signer.NativeSigningKey key, SigAlg sigAlg) {
+      this.card = card;
+      this.key = key;
+      this.sigAlg = sigAlg;
+      this.algorithmIdentifier =
+          new DefaultSignatureAlgorithmIdentifierFinder().find(sigAlg.jcaSignatureAlgorithm);
+    }
+
+    @Override
+    public AlgorithmIdentifier getAlgorithmIdentifier() {
+      return algorithmIdentifier;
+    }
+
+    @Override
+    public OutputStream getOutputStream() {
+      return buffer;
+    }
+
+    @Override
+    public byte[] getSignature() {
+      IaikPkcs11Signer.SignatureResult result =
+          card.signData(key, sigAlg.jcaDigestName, buffer.toByteArray());
+      log.debug(
+          "PAdES kart imzası: mekanizma={}, sigAlg={}",
+          result.getMechanismName(),
+          sigAlg.jcaSignatureAlgorithm);
+      byte[] signature = result.getSignature();
+      return key.isEc() ? ecdsaRawToDer(signature) : signature;
+    }
+  }
+
+  /**
+   * PKCS#11 {@code CKM_ECDSA*} çıktısı ({@code R||S}, her biri eğri boyunda sabit uzunluk) → CMS /
+   * X.509'un beklediği DER {@code ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }}.
+   *
+   * <p>Bazı sürücüler imzayı zaten DER döndürebilir; {@code 0x30} ile başlayan ve geçerli bir
+   * iki-INTEGER'lı SEQUENCE olarak çözülebilen girdi olduğu gibi bırakılır.
+   */
+  static byte[] ecdsaRawToDer(byte[] raw) {
+    if (raw == null || raw.length == 0) {
+      throw new IllegalArgumentException("ECDSA imzası boş.");
+    }
+    if (looksLikeDerEcdsa(raw)) {
+      return raw;
+    }
+    if (raw.length % 2 != 0) {
+      throw new IllegalArgumentException(
+          "ECDSA ham imza uzunluğu çift olmalı (R||S), gelen: " + raw.length);
+    }
+    int half = raw.length / 2;
+    BigInteger r = new BigInteger(1, Arrays.copyOfRange(raw, 0, half));
+    BigInteger s = new BigInteger(1, Arrays.copyOfRange(raw, half, raw.length));
+    ASN1EncodableVector v = new ASN1EncodableVector();
+    v.add(new ASN1Integer(r));
+    v.add(new ASN1Integer(s));
+    try {
+      return new DERSequence(v).getEncoded(ASN1Encoding.DER);
+    } catch (IOException e) {
+      throw new IllegalStateException("ECDSA DER kodlaması başarısız: " + e.getMessage(), e);
+    }
+  }
+
+  private static boolean looksLikeDerEcdsa(byte[] sig) {
+    if (sig[0] != 0x30) {
+      return false;
+    }
+    try {
+      org.bouncycastle.asn1.ASN1Sequence seq = org.bouncycastle.asn1.ASN1Sequence.getInstance(sig);
+      return seq.size() == 2
+          && seq.getObjectAt(0) instanceof ASN1Integer
+          && seq.getObjectAt(1) instanceof ASN1Integer
+          && seq.getEncoded(ASN1Encoding.DER).length == sig.length;
+    } catch (Exception e) {
+      return false;
+    }
+  }
 
   private static byte[] readAll(InputStream in) throws IOException {
     ByteArrayOutputStream buf = new ByteArrayOutputStream();

@@ -34,32 +34,20 @@ import static org.mockito.Mockito.when;
 
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.security.KeyStore;
-import java.security.Provider;
-import java.security.Security;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import org.bouncycastle.jce.provider.BouncyCastleProvider;
 import org.junit.jupiter.api.Test;
 
 import io.mersel.dss.agent.api.exceptions.Pkcs11AuthException;
-import io.mersel.dss.agent.api.services.keystore.Pkcs11Session;
 
 /**
  * {@link SmartCardPinValidator} davranışı.
  *
- * <p>Gerçek PKCS#11 token'a ihtiyaç duymadan {@link Pkcs11Session#wrapForTest} ile in-memory bir
- * sahte session döndürerek başarılı / başarısız doğrulama akışlarını izole ediyoruz. {@code
- * SmartCardManager.resolveLibrary} bir mock ile fake path'e yönlendirilir; {@code openSession}
- * package-private hook'u alt-sınıf override'i ile değiştirilir.
+ * <p>Gerçek PKCS#11 token'a ihtiyaç duymadan başarılı / başarısız doğrulama akışlarını izole
+ * ediyoruz. {@code SmartCardManager.resolveLibrary} bir mock ile fake path'e yönlendirilir; {@code
+ * verifyPin} package-private hook'u alt-sınıf override'i ile değiştirilir.
  */
 class SmartCardPinValidatorTest {
-
-  static {
-    if (Security.getProvider(BouncyCastleProvider.PROVIDER_NAME) == null) {
-      Security.addProvider(new BouncyCastleProvider());
-    }
-  }
 
   @Test
   void blankTerminalNameRejectedBeforeAnyResolution() {
@@ -96,12 +84,11 @@ class SmartCardPinValidatorTest {
     SmartCardPinValidator v =
         new SmartCardPinValidator(cardManager) {
           @Override
-          Pkcs11Session openSession(Path libraryPath, String pin, String terminalName) {
+          void verifyPin(Path libraryPath, String pin, String terminalName) {
             assertThat(libraryPath).isEqualTo(resolvedLib);
             assertThat(pin).isEqualTo("1234");
             assertThat(terminalName).isEqualTo("ACR39U");
             openCount.incrementAndGet();
-            return wrapEmpty();
           }
         };
 
@@ -122,7 +109,7 @@ class SmartCardPinValidatorTest {
     SmartCardPinValidator v =
         new SmartCardPinValidator(cardManager) {
           @Override
-          Pkcs11Session openSession(Path libraryPath, String pin, String terminalName) {
+          void verifyPin(Path libraryPath, String pin, String terminalName) {
             throw new Pkcs11AuthException("PIN doğrulaması başarısız.");
           }
         };
@@ -130,17 +117,5 @@ class SmartCardPinValidatorTest {
     assertThatThrownBy(() -> v.validate("ACR39U", "9999", null, null))
         .isInstanceOf(Pkcs11AuthException.class)
         .hasMessageContaining("PIN doğrulaması başarısız");
-  }
-
-  /** Boş bir software KeyStore — wrapForTest için "PIN'i kabul etti" sentetik oturumu üretir. */
-  private static Pkcs11Session wrapEmpty() {
-    try {
-      KeyStore ks = KeyStore.getInstance("PKCS12");
-      ks.load(null, "1234".toCharArray());
-      Provider bc = Security.getProvider(BouncyCastleProvider.PROVIDER_NAME);
-      return Pkcs11Session.wrapForTest(ks, bc, "1234");
-    } catch (Exception e) {
-      throw new IllegalStateException("Test session oluşturulamadı: " + e.getMessage(), e);
-    }
   }
 }

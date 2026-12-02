@@ -34,7 +34,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import io.mersel.dss.agent.api.exceptions.Pkcs11AuthException;
-import io.mersel.dss.agent.api.services.keystore.Pkcs11Session;
+import io.mersel.dss.agent.api.services.keystore.IaikPkcs11Signer;
 
 /**
  * Akıllı kart PIN'ini hafif bir {@code C_Login} + {@code C_Logout} ile doğrular. Frontend giriş
@@ -48,19 +48,21 @@ import io.mersel.dss.agent.api.services.keystore.Pkcs11Session;
  *   <li>{@link SmartCardManager#resolveLibrary(String, String, String)} 4-katmanlı strateji ile
  *       PKCS#11 lib path'ini çözer (kart tipi tespit edilemezse Layer 5 fallback exception fırlatır
  *       — controller bunu standart {@code 503 PKCS11_LIBRARY_NOT_FOUND} olarak döndürür).
- *   <li>{@link Pkcs11Session#open(Path, String)} ile public session açar; PIN doğru ise oturum
- *       login'lenir, sertifika / private key okunmaz.
- *   <li>Try-with-resources ile oturum derhal kapatılır; provider {@code Security.removeProvider}
- *       ile çıkarılır, PIN char[] sıfırlanır.
+ *   <li>{@link IaikPkcs11Signer#open(Path, String, String)} ile karta oturum açılır ve {@code
+ *       C_Login} yapılır; sertifika / private key okunmaz.
+ *   <li>Try-with-resources ile {@code C_Logout} + {@code C_CloseSession}; kartta açık oturum
+ *       kalmaz, PIN char[] sıfırlanır. Oturum kaybında ({@code CKR_SESSION_HANDLE_INVALID})
+ *       doğrulama {@link IaikPkcs11Signer#execute} tarafından otomatik tekrarlanır; PIN hatası asla
+ *       tekrar denenmez.
  * </ol>
  *
  * <p><b>Güvenlik notu:</b> Her başarısız doğrulama kartın PIN sayacını harcar. KamuSM kartlarında
  * tipik olarak 3 yanlış denemeden sonra PIN kilitlenir ve PUK ile reset gerekir. Frontend
  * <em>asla</em> ardışık otomatik retry yapmamalı, kullanıcıya açık uyarı göstermelidir.
  *
- * <p>Test edilebilirlik için {@link #openSession(Path, String)} package-private; bir
- * {@code @VisibleForTesting} hook'tur. Test sınıfları {@link Pkcs11Session#wrapForTest} ile
- * software keystore döndürerek gerçek PKCS#11 token'a ihtiyaç duymadan davranışı doğrulayabilir.
+ * <p>Test edilebilirlik için {@link #verifyPin(Path, String, String)} package-private bir
+ * {@code @VisibleForTesting} hook'tur; testler gerçek PKCS#11 token'a ihtiyaç duymadan override
+ * eder.
  */
 @Service
 public class SmartCardPinValidator {
@@ -83,7 +85,7 @@ public class SmartCardPinValidator {
    * @return doğrulanan oturumun resolved metadata'sı (lib path)
    * @throws IllegalArgumentException terminalName / pin boşsa
    * @throws Pkcs11AuthException PIN doğrulaması başarısız
-   * @throws io.mersel.dss.agent.api.exceptions.Pkcs11LibraryException provider initialize hatası
+   * @throws io.mersel.dss.agent.api.exceptions.Pkcs11LibraryException kütüphane / oturum hatası
    * @throws io.mersel.dss.agent.api.exceptions.Pkcs11LibraryNotFoundException kart tipi
    *     algılanamadı veya sürücü diskte yok
    */
@@ -104,22 +106,25 @@ public class SmartCardPinValidator {
         libraryPath,
         cardTypeOverride);
 
-    try (Pkcs11Session session = openSession(libraryPath, pin, terminalName)) {
-      log.debug(
-          "PIN doğrulama başarılı: terminal={}, provider={}",
-          terminalName,
-          session.getProviderName());
-    }
+    verifyPin(libraryPath, pin, terminalName);
+    log.debug("PIN doğrulama başarılı: terminal={}, lib={}", terminalName, libraryPath);
     return new ValidationResult(libraryPath, cardTypeOverride);
   }
 
   /**
-   * Test'in {@link Pkcs11Session#wrapForTest} ile in-memory bir keystore döndürebilmesi için ayrı
-   * tutulmuş factory metod. Production'da {@link Pkcs11Session#open(Path, String, String)} çağırır;
-   * {@code terminalName} birden çok gerçek kart varken doğru slot'un seçilmesini sağlar.
+   * Kartta {@code C_Login} + {@code C_Logout} (IAIK PKCS#11). Test'lerin gerçek token olmadan
+   * override edebilmesi için ayrı tutulmuş hook; {@code terminalName} birden çok gerçek kart varken
+   * doğru slot'un seçilmesini sağlar.
    */
-  Pkcs11Session openSession(Path libraryPath, String pin, String terminalName) {
-    return Pkcs11Session.open(libraryPath, pin, terminalName);
+  void verifyPin(final Path libraryPath, final String pin, final String terminalName) {
+    IaikPkcs11Signer.execute(
+        libraryPath,
+        "pin-dogrulama",
+        () -> {
+          try (IaikPkcs11Signer card = IaikPkcs11Signer.open(libraryPath, pin, terminalName)) {
+            return card.getSlotId();
+          }
+        });
   }
 
   /** Başarılı doğrulamadan dönen küçük value tipi — controller bunu REST yanıtına çevirir. */

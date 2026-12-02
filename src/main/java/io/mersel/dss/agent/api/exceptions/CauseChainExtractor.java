@@ -89,8 +89,6 @@ public final class CauseChainExtractor {
    * cur.getCause(); }} cycle-walker template'inin tek kaynak noktasıdır:
    *
    * <ul>
-   *   <li>{@code IaikPkcs11Signer.requiresIaikFallback}
-   *   <li>{@code XadesService.describePathology}
    *   <li>{@code Pkcs11Errors.extractCkrCode}
    * </ul>
    *

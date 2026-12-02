@@ -32,31 +32,37 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.security.KeyStoreException;
 
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.web.multipart.MultipartFile;
+import org.xipki.pkcs11.wrapper.PKCS11Exception;
 
 import io.mersel.dss.agent.api.dtos.SignDocumentDto;
+import io.mersel.dss.agent.api.exceptions.Pkcs11AuthException;
+import io.mersel.dss.agent.api.exceptions.Pkcs11LibraryException;
 import io.mersel.dss.agent.api.exceptions.SignatureOperationException;
+import io.mersel.dss.agent.api.exceptions.SignerException;
 import io.mersel.dss.agent.api.models.SignatureDiagnostics;
 import io.mersel.dss.agent.api.services.certificate.CertificateChainBuilder;
+import io.mersel.dss.agent.api.services.keystore.Pkcs11Errors;
 import io.mersel.dss.agent.api.services.smartcard.SmartCardManager;
 import io.mersel.dss.agent.api.services.smartcard.SmartCardReaderService;
 
-import xades4j.verification.UnexpectedJCAException;
-
 /**
- * {@link XadesService#signXmlDocument} dispatch logic'i için kanıt testi: xades4j path SunPKCS11
- * dual-key CKA_ID çakışmasıyla patladığında akış native fallback'e dönmeli.
+ * {@link XadesService} fiziksel kart dispatch'i: XAdES-BES ve counter-signature tek yoldan (IAIK
+ * native) geçer ve {@link io.mersel.dss.agent.api.services.keystore.IaikPkcs11Signer#execute}
+ * altında çalışır — oturum kaybı şeffaf biçimde tekrar denenir, PIN hatası tekrar denenmez.
  *
- * <p>Sahada token kullanılmadan bu davranışı test etmek için {@code doXadesBesSign} ve {@code
- * doXadesBesSignNative} metotları Mockito spy üzerinden override edilir; çağrı sayıları doğrulanır.
+ * <p>Kart olmadan test için {@code doXadesBesSignNative} / {@code doCounterSignatureNative} Mockito
+ * spy ile override edilir; çağrı sayıları doğrulanır.
  */
 class XadesServiceDispatchTest {
+
+  private static final String CERT_ID = "a2c3dfb6572a06";
+  private static final long CKR_SESSION_HANDLE_INVALID = 0xB3L;
+  private static final long CKR_PIN_INCORRECT = 0xA0L;
 
   private SignDocumentDto dto() {
     SignDocumentDto dto = new SignDocumentDto();
@@ -66,7 +72,7 @@ class XadesServiceDispatchTest {
     dto.setContent(file);
     dto.setTerminalName("Feitian SCR301");
     dto.setPin("1234");
-    dto.setCertificateId("a2c3dfb6572a06");
+    dto.setCertificateId(CERT_ID);
     return dto;
   }
 
@@ -81,276 +87,125 @@ class XadesServiceDispatchTest {
             cm, cb, rs, new io.mersel.dss.agent.api.services.virtualtoken.VirtualTokenRegistry()));
   }
 
-  @Test
-  void duplicateCkaIdFallsBackToNativePath() throws Exception {
-    Path libPath = Paths.get("/tmp/dummy-libakisp11.dylib");
-    XadesService svc = newSpyService(libPath);
+  private static Path lib(String name) {
+    return Paths.get("/nonexistent/dispatch-test/" + name + "/libakisp11.dylib");
+  }
 
-    KeyStoreException ks =
-        new KeyStoreException(
-            "invalid KeyStore state: found 2 private keys sharing CKA_ID"
-                + " 0x5dba00cc74e842ccc17d4154fdf1062824d73419");
-    UnexpectedJCAException xades4jFail = new UnexpectedJCAException(ks.getMessage(), ks);
+  private static RuntimeException sessionLoss() {
+    return Pkcs11Errors.toException(new PKCS11Exception(CKR_SESSION_HANDLE_INVALID), "C_Sign");
+  }
 
-    // 1) xades4j path patla
-    Mockito.doThrow(xades4jFail)
-        .when(svc)
-        .doXadesBesSign(
-            Mockito.any(byte[].class),
-            Mockito.eq(libPath),
-            Mockito.eq("a2c3dfb6572a06"),
-            Mockito.eq("1234"),
-            Mockito.any(SignatureDiagnostics.class));
-    // 2) native path başarılı dön
-    byte[] nativeOutput = "<r><Signature/></r>".getBytes(StandardCharsets.UTF_8);
-    Mockito.doReturn(nativeOutput)
-        .when(svc)
-        .doXadesBesSignNative(
-            Mockito.any(byte[].class),
-            Mockito.eq(libPath),
-            Mockito.eq("a2c3dfb6572a06"),
-            Mockito.eq("1234"),
-            Mockito.any(SignatureDiagnostics.class));
+  private static byte[] nativeSign(XadesService svc, Path libPath) throws Exception {
+    return svc.doXadesBesSignNative(
+        Mockito.any(byte[].class),
+        Mockito.eq(libPath),
+        Mockito.eq(CERT_ID),
+        Mockito.eq("1234"),
+        Mockito.any(SignatureDiagnostics.class));
+  }
 
-    byte[] result = svc.signXmlDocument(dto());
-    assertThat(result).isEqualTo(nativeOutput);
-
-    // Çağrı sayısı kanıtı: her iki yol da çağrıldı, sırasıyla.
-    Mockito.verify(svc, Mockito.times(1))
-        .doXadesBesSign(
-            Mockito.any(byte[].class),
-            Mockito.eq(libPath),
-            Mockito.anyString(),
-            Mockito.anyString(),
-            Mockito.any(SignatureDiagnostics.class));
-    Mockito.verify(svc, Mockito.times(1))
-        .doXadesBesSignNative(
-            Mockito.any(byte[].class),
-            Mockito.eq(libPath),
-            Mockito.anyString(),
-            Mockito.anyString(),
-            Mockito.any(SignatureDiagnostics.class));
+  private static byte[] nativeCounterSign(XadesService svc, Path libPath) throws Exception {
+    return svc.doCounterSignatureNative(
+        Mockito.any(byte[].class),
+        Mockito.eq(libPath),
+        Mockito.eq(CERT_ID),
+        Mockito.eq("1234"),
+        Mockito.any(SignatureDiagnostics.class));
   }
 
   @Test
-  void unrelatedFailureDoesNotTriggerNativeFallback() throws Exception {
-    Path libPath = Paths.get("/tmp/dummy-libakisp11.dylib");
+  void physicalCard_signsThroughNativePathOnce() throws Exception {
+    Path libPath = lib("ok");
     XadesService svc = newSpyService(libPath);
+    byte[] out = "<r><Signature/></r>".getBytes(StandardCharsets.UTF_8);
+    nativeSign(Mockito.doReturn(out).when(svc), libPath);
 
-    // CKA_ID dışında, kart hatası — native'e DÜŞMEMELİ.
-    RuntimeException pinFail = new RuntimeException("CKR_PIN_INCORRECT (0x000000A0)");
-    Mockito.doThrow(pinFail)
-        .when(svc)
-        .doXadesBesSign(
-            Mockito.any(byte[].class),
-            Mockito.any(Path.class),
-            Mockito.anyString(),
-            Mockito.anyString(),
-            Mockito.any(SignatureDiagnostics.class));
+    assertThat(svc.signXmlDocument(dto())).isEqualTo(out);
+
+    nativeSign(Mockito.verify(svc, Mockito.times(1)), libPath);
+  }
+
+  @Test
+  void sessionLossDuringSign_isRetriedTransparently() throws Exception {
+    Path libPath = lib("retry");
+    XadesService svc = newSpyService(libPath);
+    byte[] out = "<r><Signature/></r>".getBytes(StandardCharsets.UTF_8);
+    nativeSign(Mockito.doThrow(sessionLoss()).doReturn(out).when(svc), libPath);
+
+    assertThat(svc.signXmlDocument(dto())).isEqualTo(out);
+
+    nativeSign(Mockito.verify(svc, Mockito.times(2)), libPath);
+  }
+
+  @Test
+  void persistentSessionLoss_surfacesSessionLostWithDiagnostics() throws Exception {
+    Path libPath = lib("lost");
+    XadesService svc = newSpyService(libPath);
+    nativeSign(Mockito.doThrow(sessionLoss()).when(svc), libPath);
 
     assertThatThrownBy(() -> svc.signXmlDocument(dto()))
-        .isInstanceOf(SignatureOperationException.class);
+        .isInstanceOf(Pkcs11LibraryException.class)
+        .satisfies(
+            e -> {
+              Pkcs11LibraryException ple = (Pkcs11LibraryException) e;
+              assertThat(ple.getErrorCode()).isEqualTo(Pkcs11Errors.SESSION_LOST_CODE);
+              assertThat(ple.getDiagnostics()).isNotNull();
+            });
 
-    Mockito.verify(svc, Mockito.never())
-        .doXadesBesSignNative(
-            Mockito.any(byte[].class),
-            Mockito.any(Path.class),
-            Mockito.anyString(),
-            Mockito.anyString(),
-            Mockito.any(SignatureDiagnostics.class));
+    nativeSign(Mockito.verify(svc, Mockito.times(3)), libPath);
   }
 
   @Test
-  void nativeFallbackAlsoFailsSuppressesOriginal() throws Exception {
-    Path libPath = Paths.get("/tmp/dummy-libakisp11.dylib");
+  void pinError_passesThroughWithoutRetry() throws Exception {
+    Path libPath = lib("pin");
     XadesService svc = newSpyService(libPath);
+    RuntimeException pin =
+        Pkcs11Errors.toException(new PKCS11Exception(CKR_PIN_INCORRECT), "C_Login");
+    nativeSign(Mockito.doThrow(pin).when(svc), libPath);
 
-    KeyStoreException ks =
-        new KeyStoreException(
-            "invalid KeyStore state: found 2 private keys sharing CKA_ID 0xdeadbeef");
-    Mockito.doThrow(new UnexpectedJCAException(ks.getMessage(), ks))
-        .when(svc)
-        .doXadesBesSign(
-            Mockito.any(byte[].class),
-            Mockito.any(Path.class),
-            Mockito.anyString(),
-            Mockito.anyString(),
-            Mockito.any(SignatureDiagnostics.class));
-    RuntimeException nativeFail = new RuntimeException("C_Sign başarısız: CKR_DATA_LEN_RANGE");
-    Mockito.doThrow(nativeFail)
-        .when(svc)
-        .doXadesBesSignNative(
-            Mockito.any(byte[].class),
-            Mockito.any(Path.class),
-            Mockito.anyString(),
-            Mockito.anyString(),
-            Mockito.any(SignatureDiagnostics.class));
+    assertThatThrownBy(() -> svc.signXmlDocument(dto()))
+        .isSameAs(pin)
+        .isInstanceOf(Pkcs11AuthException.class);
+    assertThat(((SignerException) pin).getDiagnostics()).isNotNull();
 
-    // Hem orijinal hem native failure raporlanmalı; native cause primary, original suppressed.
-    ArgumentCaptor<byte[]> bytesCap = ArgumentCaptor.forClass(byte[].class);
+    nativeSign(Mockito.verify(svc, Mockito.times(1)), libPath);
+  }
+
+  @Test
+  void unrelatedFailure_isWrappedAsSignatureOperationException() throws Exception {
+    Path libPath = lib("other");
+    XadesService svc = newSpyService(libPath);
+    nativeSign(Mockito.doThrow(new IllegalStateException("canonicalization")).when(svc), libPath);
+
     assertThatThrownBy(() -> svc.signXmlDocument(dto()))
         .isInstanceOf(SignatureOperationException.class)
-        .hasMessageContaining("native fallback de patladı");
+        .hasMessageContaining("canonicalization");
 
-    Mockito.verify(svc, Mockito.times(1))
-        .doXadesBesSignNative(
-            bytesCap.capture(),
-            Mockito.any(Path.class),
-            Mockito.anyString(),
-            Mockito.anyString(),
-            Mockito.any(SignatureDiagnostics.class));
+    nativeSign(Mockito.verify(svc, Mockito.times(1)), libPath);
   }
 
   @Test
-  void counterSignatureFallsBackToNativeOnCkaIdCollision() throws Exception {
-    Path libPath = Paths.get("/tmp/dummy-libakisp11.dylib");
+  void counterSignature_usesNativePathAndRecoversFromSessionLoss() throws Exception {
+    Path libPath = lib("counter");
     XadesService svc = newSpyService(libPath);
+    byte[] out = "<doc><Signature/></doc>".getBytes(StandardCharsets.UTF_8);
+    nativeCounterSign(Mockito.doThrow(sessionLoss()).doReturn(out).when(svc), libPath);
 
-    // SunPKCS11 counter-sig yolu CKA_ID collision ile patlar (dual-key SIGN0+SIGN1).
-    SignatureOperationException sunFail =
-        new SignatureOperationException(
-            SignatureOperationException.CODE_FAILED,
-            "XAdES CounterSignature başarısız: invalid KeyStore state: found 2 private keys"
-                + " sharing CKA_ID 0xdeadbeef",
-            new java.security.KeyStoreException("found 2 private keys sharing CKA_ID 0xdeadbeef"));
-    Mockito.doThrow(sunFail)
-        .when(svc)
-        .signHrCounterSignatureViaSunPkcs11(
-            Mockito.eq(libPath),
-            Mockito.any(SignDocumentDto.class),
-            Mockito.any(SignatureDiagnostics.class));
+    assertThat(svc.signHrXmlCounterSignature(dto())).isEqualTo(out);
 
-    byte[] nativeOutput = "<doc><Signature/></doc>".getBytes(StandardCharsets.UTF_8);
-    Mockito.doReturn(nativeOutput)
-        .when(svc)
-        .doCounterSignatureNative(
-            Mockito.any(byte[].class),
-            Mockito.eq(libPath),
-            Mockito.eq("a2c3dfb6572a06"),
-            Mockito.eq("1234"),
-            Mockito.any(SignatureDiagnostics.class));
-
-    byte[] result = svc.signHrXmlCounterSignature(dto());
-    assertThat(result).isEqualTo(nativeOutput);
-
-    Mockito.verify(svc, Mockito.times(1))
-        .doCounterSignatureNative(
-            Mockito.any(byte[].class),
-            Mockito.eq(libPath),
-            Mockito.anyString(),
-            Mockito.anyString(),
-            Mockito.any(SignatureDiagnostics.class));
+    nativeCounterSign(Mockito.verify(svc, Mockito.times(2)), libPath);
   }
 
   @Test
-  void counterSignatureFallsBackToNativeOnFunctionNotSupported() throws Exception {
-    Path libPath = Paths.get("/tmp/dummy-libakisp11.dylib");
+  void counterSignature_unrelatedFailureIsWrapped() throws Exception {
+    Path libPath = lib("counter-other");
     XadesService svc = newSpyService(libPath);
-
-    // Raw-only firmware: SunPKCS11 multi-part C_SignUpdate → CKR_FUNCTION_NOT_SUPPORTED.
-    SignatureOperationException sunFail =
-        new SignatureOperationException(
-            SignatureOperationException.CODE_ALGORITHM_UNSUPPORTED,
-            "XAdES CounterSignature başarısız: update() failed | root: CKR_FUNCTION_NOT_SUPPORTED",
-            new RuntimeException("CKR_FUNCTION_NOT_SUPPORTED"));
-    Mockito.doThrow(sunFail)
-        .when(svc)
-        .signHrCounterSignatureViaSunPkcs11(
-            Mockito.eq(libPath),
-            Mockito.any(SignDocumentDto.class),
-            Mockito.any(SignatureDiagnostics.class));
-
-    byte[] nativeOutput = "<doc><Signature/></doc>".getBytes(StandardCharsets.UTF_8);
-    Mockito.doReturn(nativeOutput)
-        .when(svc)
-        .doCounterSignatureNative(
-            Mockito.any(byte[].class),
-            Mockito.eq(libPath),
-            Mockito.anyString(),
-            Mockito.anyString(),
-            Mockito.any(SignatureDiagnostics.class));
-
-    assertThat(svc.signHrXmlCounterSignature(dto())).isEqualTo(nativeOutput);
-
-    Mockito.verify(svc, Mockito.times(1))
-        .doCounterSignatureNative(
-            Mockito.any(byte[].class),
-            Mockito.eq(libPath),
-            Mockito.anyString(),
-            Mockito.anyString(),
-            Mockito.any(SignatureDiagnostics.class));
-  }
-
-  @Test
-  void counterSignatureFallsBackToNativeOnAttributeSensitive() throws Exception {
-    Path libPath = Paths.get("/tmp/dummy-libakisp11.dylib");
-    XadesService svc = newSpyService(libPath);
-
-    // Sensitive EC anahtar: SunPKCS11 JSR-105 ECDSA yolu hassas attribute okumaya kalkışır →
-    // ProviderException sarılı CKR_ATTRIBUTE_SENSITIVE (AKİS akisp11 EC kart, sahada görülen
-    // trace).
-    SignatureOperationException sunFail =
-        new SignatureOperationException(
-            SignatureOperationException.CODE_FAILED,
-            "XAdES CounterSignature başarısız: sun.security.pkcs11.wrapper.PKCS11Exception:"
-                + " CKR_ATTRIBUTE_SENSITIVE | root: CKR_ATTRIBUTE_SENSITIVE",
-            new java.security.ProviderException(
-                "sun.security.pkcs11.wrapper.PKCS11Exception: CKR_ATTRIBUTE_SENSITIVE"));
-    Mockito.doThrow(sunFail)
-        .when(svc)
-        .signHrCounterSignatureViaSunPkcs11(
-            Mockito.eq(libPath),
-            Mockito.any(SignDocumentDto.class),
-            Mockito.any(SignatureDiagnostics.class));
-
-    byte[] nativeOutput = "<doc><Signature/></doc>".getBytes(StandardCharsets.UTF_8);
-    Mockito.doReturn(nativeOutput)
-        .when(svc)
-        .doCounterSignatureNative(
-            Mockito.any(byte[].class),
-            Mockito.eq(libPath),
-            Mockito.anyString(),
-            Mockito.anyString(),
-            Mockito.any(SignatureDiagnostics.class));
-
-    assertThat(svc.signHrXmlCounterSignature(dto())).isEqualTo(nativeOutput);
-
-    Mockito.verify(svc, Mockito.times(1))
-        .doCounterSignatureNative(
-            Mockito.any(byte[].class),
-            Mockito.eq(libPath),
-            Mockito.anyString(),
-            Mockito.anyString(),
-            Mockito.any(SignatureDiagnostics.class));
-  }
-
-  @Test
-  void counterSignatureUnrelatedFailureDoesNotFallback() throws Exception {
-    Path libPath = Paths.get("/tmp/dummy-libakisp11.dylib");
-    XadesService svc = newSpyService(libPath);
-
-    // PIN hatası — native'e DÜŞMEMELİ, kullanıcıya olduğu gibi raporlanmalı.
-    SignatureOperationException sunFail =
-        new SignatureOperationException(
-            SignatureOperationException.CODE_FAILED,
-            "XAdES CounterSignature başarısız: CKR_PIN_INCORRECT (0x000000A0)",
-            new RuntimeException("CKR_PIN_INCORRECT"));
-    Mockito.doThrow(sunFail)
-        .when(svc)
-        .signHrCounterSignatureViaSunPkcs11(
-            Mockito.eq(libPath),
-            Mockito.any(SignDocumentDto.class),
-            Mockito.any(SignatureDiagnostics.class));
+    nativeCounterSign(Mockito.doThrow(new IllegalStateException("xpath")).when(svc), libPath);
 
     assertThatThrownBy(() -> svc.signHrXmlCounterSignature(dto()))
-        .isInstanceOf(SignatureOperationException.class);
+        .isInstanceOf(SignatureOperationException.class)
+        .hasMessageContaining("xpath");
 
-    Mockito.verify(svc, Mockito.never())
-        .doCounterSignatureNative(
-            Mockito.any(byte[].class),
-            Mockito.any(Path.class),
-            Mockito.anyString(),
-            Mockito.anyString(),
-            Mockito.any(SignatureDiagnostics.class));
+    nativeCounterSign(Mockito.verify(svc, Mockito.times(1)), libPath);
   }
 }

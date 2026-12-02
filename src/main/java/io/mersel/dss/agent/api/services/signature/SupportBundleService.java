@@ -138,7 +138,13 @@ public class SupportBundleService {
     jvm.put("java.version", System.getProperty("java.version"));
     jvm.put("java.vendor", System.getProperty("java.vendor"));
     jvm.put("java.vm.name", System.getProperty("java.vm.name"));
+    jvm.put("java.home", System.getProperty("java.home"));
+    jvm.put("java.ext.dirs", System.getProperty("java.ext.dirs"));
     overview.put("environment", jvm);
+    // PKCS#11 geçidi sayaçları: açık oturum, oturum kaybı / kurtarma, modül reset, kilit durumu.
+    // "Kart ara sıra CKR_SESSION_HANDLE_INVALID veriyor" şikâyetlerinde tek bakışta görünsün.
+    overview.put(
+        "pkcs11", io.mersel.dss.agent.api.services.keystore.IaikPkcs11Signer.diagnosticsSnapshot());
     putEntry(zip, "overview.json", mapper.writeValueAsString(overview));
   }
 

@@ -166,6 +166,8 @@ public class PcscEnvironment {
     m.put("javaVersion", System.getProperty("java.version", ""));
     m.put("pcscLibraryPath", resolvedLibraryPath != null ? resolvedLibraryPath : "(default)");
     m.put("pcscResolutionReason", resolutionReason != null ? resolutionReason : "");
+    m.put("javaHome", System.getProperty("java.home", ""));
+    m.put("pkcs11Backend", "iaik-pkcs11");
     return m;
   }
 

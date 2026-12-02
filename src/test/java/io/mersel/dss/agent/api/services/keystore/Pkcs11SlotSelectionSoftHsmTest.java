@@ -40,13 +40,12 @@ import org.junit.jupiter.api.Test;
 /**
  * "Çok sürücülü / çok slotlu makine" slot-seçim fix'inin canlı (SoftHSM) regresyon testi.
  *
- * <p><b>Neden var?</b> {@link IaikPkcs11Signer#findTokenPresentSlotId} + {@link Pkcs11Session#open}
- * birden çok slot içeren (biri boş) bir PKCS#11 kütüphanesinde gerçek kartın slot'unu seçip
- * SunPKCS11 config'ine {@code slot = <id>} yazmalı; aksi halde SunPKCS11 default {@code
- * slotListIndex=0} davranışı boş bir sanal okuyucuya (Aladdin VR / Rainbow iKey Virtual Reader)
- * denk gelince {@code NoSuchAlgorithmException: no such algorithm: PKCS11} / "PKCS11 not found"
- * verir. Bu test SoftHSM ile tam o ortamı (token'lı slot + boş uninitialized slot) kurup fix'in
- * doğru slot'u seçtiğini ve {@code Pkcs11Session.open}'ın login olabildiğini doğrular.
+ * <p><b>Neden var?</b> {@link IaikPkcs11Signer#findTokenPresentSlotId} + {@link
+ * IaikPkcs11Signer#open} birden çok slot içeren (biri boş) bir PKCS#11 kütüphanesinde gerçek kartın
+ * slot'unu seçmeli; ilk slot'a körü körüne bağlanmak boş bir sanal okuyucuya (Aladdin VR / Rainbow
+ * iKey Virtual Reader) denk gelince "token yok" hatası verir. Bu test SoftHSM ile tam o ortamı
+ * (token'lı slot + boş uninitialized slot) kurup doğru slot'un seçildiğini ve login'in o slot
+ * üzerinde yapıldığını doğrular.
  *
  * <p><b>Donanım gerekmez.</b> Ortam değişkenleri verilmediğinde {@code assumeTrue} ile atlanır
  * (CI'da yeşil kalır). Yerelde çalıştırmak için:
@@ -94,12 +93,11 @@ class Pkcs11SlotSelectionSoftHsmTest {
         .as("token-present slotID bulunmalı (getSlotList(true) boş slot'u eler)")
         .isPresent();
 
-    // (2) Gerçek fixlenmiş yol: open() config'e slot=<id> yazar, doğru okuyucuya kilitlenir ve
-    // PIN ile C_Login yapar. Boş slot 0 patolojisi yaşanmadan başarılı olmalı.
-    try (Pkcs11Session session = Pkcs11Session.open(lib, pin)) {
-      assertThat(session.getProviderName())
-          .as("SunPKCS11 provider token-present slot üzerinde ayağa kalkmalı")
-          .isNotEmpty();
+    // (2) Oturum + login aynı token-present slot üzerinde açılmalı (boş slot 0 patolojisi yok).
+    try (IaikPkcs11Signer card = IaikPkcs11Signer.open(lib, pin)) {
+      assertThat(card.getSlotId())
+          .as("oturum token-present slot üzerinde açılmalı")
+          .isEqualTo(slotId.getAsLong());
     }
   }
 }

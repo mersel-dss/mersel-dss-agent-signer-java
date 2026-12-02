@@ -26,38 +26,30 @@
  */
 package io.mersel.dss.agent.api.services.smartcard;
 
-import java.io.IOException;
-import java.lang.reflect.Constructor;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.KeyStore;
-import java.security.Provider;
-import java.security.Security;
 import java.util.Optional;
-import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
-import io.mersel.dss.agent.api.services.keystore.BouncyCastleSetup;
+import io.mersel.dss.agent.api.services.keystore.IaikPkcs11Signer;
 import io.mersel.dss.agent.api.services.keystore.Pkcs11LibraryResolver;
 
 /**
  * Layer 3 — PKCS#11 module probe.
  *
  * <p>L1 (exact ATR) ve L2 (historical-bytes regex) başarısız olduğunda devreye girer. Diskte
- * bulunan tüm vendor PKCS#11 lib'leri sırayla {@code SunPKCS11} provider'ı ile başlatılır; ilk
- * "kart slot'unda token var" yanıtı veren lib, kartın gerçek vendor'ünü ele verir.
+ * bulunan tüm vendor PKCS#11 lib'leri sırayla IAIK PKCS#11 wrapper ile yüklenip ({@code
+ * C_Initialize}) {@code C_GetSlotList(tokenPresent=true)} sorulur; ilk "kart slot'unda token var"
+ * yanıtı veren lib, kartın gerçek vendor'ünü ele verir. Oturum açılmaz, PIN istenmez.
  *
  * <h2>Maliyet ve performans</h2>
  *
- * Her SunPKCS11 init pratikte 200ms-2s sürer (vendor lib JNI dlopen + C_Initialize + slot scan). Bu
+ * Her lib denemesi pratikte 100ms-2s sürer (vendor lib JNI dlopen + C_Initialize + slot scan). Bu
  * yüzden:
  *
  * <ul>
@@ -68,15 +60,15 @@ import io.mersel.dss.agent.api.services.keystore.Pkcs11LibraryResolver;
  *
  * <h2>Yan etki yönetimi</h2>
  *
- * Probe sırasında provider {@code Security.addProvider} yapılır; her denemeden sonra hemen {@code
- * Security.removeProvider} ile kaldırılır. Geçici config dosyaları silinir. Hata durumlarında
- * native JNI {@code UnsatisfiedLinkError}, {@code ProviderException}, {@code Error} bile yutulur —
- * yanlış vendor lib'inin yüklenmesi bütün servisi devirmemeli.
+ * Probe JCA provider kaydetmez, geçici dosya yazmaz ve karta oturum açmaz. Yüklenen modül {@link
+ * IaikPkcs11Signer} modül cache'inde kalır (aynı lib sonradan imza için kullanılırsa ikinci {@code
+ * C_Initialize} yapılmaz). Hata durumlarında native JNI {@code UnsatisfiedLinkError} dahil her şey
+ * yutulur — yanlış vendor lib'inin yüklenmesi bütün servisi devirmemeli.
  *
  * <h2>Test edilebilirlik</h2>
  *
- * SunPKCS11 init kabuğu {@link ProbeStep} fonksiyonel arayüzü altında soyutlanmıştır; testler
- * mock'lu adımlar ile probe akışını JNI olmadan doğrular.
+ * Native kabuk {@link ProbeStep} fonksiyonel arayüzü altında soyutlanmıştır; testler mock'lu
+ * adımlar ile probe akışını JNI olmadan doğrular.
  */
 @Component
 public class Pkcs11ModuleProbe {
@@ -86,8 +78,6 @@ public class Pkcs11ModuleProbe {
   /** Probe cache TTL. Kart sabit kaldığı sürece sonucu tutmak için yeterince uzun. */
   static final long PROBE_CACHE_TTL_MS = 30_000L;
 
-  private static final AtomicInteger SEQ = new AtomicInteger(0);
-
   private final CardTypeRegistry registry;
   private final Pkcs11LibraryResolver resolver;
   private final ProbeStep probeStep;
@@ -95,8 +85,8 @@ public class Pkcs11ModuleProbe {
       new ConcurrentHashMap<String, CachedProbe>();
 
   /**
-   * Tek bir PKCS#11 lib'i {@code SunPKCS11} provider'ı ile başlatıp slot'taki token'ı görmeye
-   * çalışan atomik adım. {@code true} → bu lib gerçek kart vendor'üdür.
+   * Tek bir PKCS#11 lib'ini yükleyip slot'taki token'ı görmeye çalışan atomik adım. {@code true} →
+   * bu lib gerçek kart vendor'üdür.
    */
   @FunctionalInterface
   public interface ProbeStep {
@@ -115,7 +105,7 @@ public class Pkcs11ModuleProbe {
 
   @Autowired
   public Pkcs11ModuleProbe(CardTypeRegistry registry, Pkcs11LibraryResolver resolver) {
-    this(registry, resolver, Pkcs11ModuleProbe::defaultSunPkcs11Probe);
+    this(registry, resolver, IaikPkcs11Signer::hasTokenPresent);
   }
 
   /** Test ctor — ProbeStep'i mock'lar. */
@@ -171,7 +161,7 @@ public class Pkcs11ModuleProbe {
         try {
           ok = probeStep.tryInit(libPath);
         } catch (Throwable t) {
-          // Native crash, UnsatisfiedLinkError, ProviderException → yut, devam et.
+          // Native crash, UnsatisfiedLinkError → yut, devam et.
           log.debug(
               "L3 probe {} ({}): yüklenemedi ({})",
               cardType.getName(),
@@ -202,91 +192,5 @@ public class Pkcs11ModuleProbe {
   /** Cache'i manuel temizle (kart değişikliği şüphesinde). */
   public void invalidate() {
     cache.clear();
-  }
-
-  /* ----------------- default SunPKCS11 probe step ----------------- */
-
-  /**
-   * Default probe adımı: geçici bir config dosyası yaz, {@code sun.security.pkcs11.SunPKCS11}
-   * ctor'ü reflection ile çağır, {@code KeyStore.PKCS11.load(null, null)} dene. Başarılıysa lib
-   * gerçek kart vendor'üdür.
-   *
-   * <p>{@code load(null, null)} PIN'siz çağrı: SunPKCS11 token'a "C_OpenSession" yapar ama
-   * "C_Login" istemez; bu sayede PIN'siz olarak slot'ta token olup olmadığını anlayabiliriz. Token
-   * yoksa ProviderException atılır.
-   */
-  private static boolean defaultSunPkcs11Probe(Path libraryPath) {
-    // PIN'siz ks.load(null, null) public objeleri tarar; karta yazılı bir EC sertifikası veya
-    // public key SunEC'nin "Only named ECParameters supported" hatasını tetikleyebilir. BC'yi
-    // önceden kayıt etmek probe'un yanlış-negatif (bu lib yanlış vendor sandık) sonuç dönmesini
-    // engeller.
-    BouncyCastleSetup.ensureRegistered();
-
-    String name =
-        "merselProbe-" + SEQ.incrementAndGet() + "-" + UUID.randomUUID().toString().substring(0, 8);
-    Path configFile;
-    try {
-      configFile = writeConfigFile(name, libraryPath.toString());
-    } catch (IOException e) {
-      log.debug("L3 probe config yazılamadı: {}", e.getMessage());
-      return false;
-    }
-    Provider provider;
-    try {
-      provider = instantiateSunPkcs11(configFile.toString());
-    } catch (Throwable t) {
-      silentDelete(configFile);
-      // SunPKCS11 ctor "no token present" durumunda da exception atar; debug-only log.
-      log.debug(
-          "L3 probe init ({}): {}",
-          libraryPath,
-          t.getClass().getSimpleName() + ": " + t.getMessage());
-      return false;
-    }
-    try {
-      Security.addProvider(provider);
-      KeyStore ks = KeyStore.getInstance("PKCS11", provider);
-      // PIN'siz load — sadece slot'ta token var mı baktırırız. Başarısızsa exception.
-      ks.load(null, null);
-      return true;
-    } catch (Throwable t) {
-      log.debug(
-          "L3 probe load ({}): {}",
-          libraryPath,
-          t.getClass().getSimpleName() + ": " + t.getMessage());
-      return false;
-    } finally {
-      try {
-        Security.removeProvider(provider.getName());
-      } catch (Throwable ignore) {
-        /* noop */
-      }
-      silentDelete(configFile);
-    }
-  }
-
-  private static Path writeConfigFile(String providerName, String libraryPath) throws IOException {
-    StringBuilder sb = new StringBuilder();
-    sb.append("name = ").append(providerName).append('\n');
-    sb.append("library = ").append(libraryPath).append('\n');
-    sb.append("showInfo = false\n");
-    Path file = Files.createTempFile("mersel-pkcs11-probe-", ".cfg");
-    Files.write(file, sb.toString().getBytes(StandardCharsets.UTF_8));
-    return file;
-  }
-
-  private static Provider instantiateSunPkcs11(String configFilePath) throws Exception {
-    Class<?> cls = Class.forName("sun.security.pkcs11.SunPKCS11");
-    Constructor<?> ctor = cls.getConstructor(String.class);
-    return (Provider) ctor.newInstance(configFilePath);
-  }
-
-  private static void silentDelete(Path p) {
-    if (p == null) return;
-    try {
-      Files.deleteIfExists(p);
-    } catch (IOException ignore) {
-      /* noop */
-    }
   }
 }
