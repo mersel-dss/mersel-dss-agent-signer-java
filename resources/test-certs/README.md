@@ -17,17 +17,19 @@ published** mali mühür test sertifikalarını barındırır. Repo'ya commit ed
 
 - `kurum` — `testkurum01`, `testkurum02`, ...
 - `algo` — `rsa2048` veya `ec384`
-- `domain` — Kamu SM ZIP'inde geçen sahiplik adı (`test.com.tr`, `sm.gov.tr`)
+- `domain` — Kamu SM ZIP'inde geçen sahiplik adı (`test.com.tr`, `test.gov.tr`)
 - `password` — PKCS#12 password (son `_` ile başlayan segment)
 
 Alias her PFX için sabit: `"1"` (`PfxTestKey.DEFAULT_ALIAS`).
 
 ## Mevcut envanter
 
-| Dosya | Algoritma | Notlar |
-|-------|-----------|--------|
-| `testkurum01_rsa2048@test.com.tr_614573.pfx` | RSA-2048 | PAdES SHA-256/RSA için |
-| `testkurum02_ec384@test.com.tr_825095.pfx`   | EC-P384  | PAdES SHA-384/ECDSA için |
+| Dosya | Algoritma | Son geçerlilik | Notlar |
+|-------|-----------|----------------|--------|
+| `testkurum01_rsa2048@test.com.tr_614573.pfx` | RSA-2048 | 2026-10-01 (doldu) | RSA yolunun birim testleri için; Kamu SM yenilemedi |
+| `testkurum02_ec384@test.com.tr_825095.pfx`   | EC-P384  | 2028-05-14 | SHA-384/ECDSA için |
+| `testkurum03_ec384@test.com.tr_540425.pfx`   | EC-P384  | 2028-05-14 | SHA-384/ECDSA için |
+| `testkurum17_ec384@test.gov.tr_328829.pfx`   | EC-P384  | 2028-05-20 | SHA-384/ECDSA için; numarası 11 haneli (`12345678917`) |
 
 ## Kaynak
 

@@ -50,7 +50,9 @@ import java.util.regex.Pattern;
  */
 public enum PfxTestKey {
   KURUM01_RSA2048("testkurum01_rsa2048@test.com.tr_614573.pfx", Algorithm.RSA_2048),
-  KURUM02_EC384("testkurum02_ec384@test.com.tr_825095.pfx", Algorithm.EC_P384);
+  KURUM02_EC384("testkurum02_ec384@test.com.tr_825095.pfx", Algorithm.EC_P384),
+  KURUM03_EC384("testkurum03_ec384@test.com.tr_540425.pfx", Algorithm.EC_P384),
+  KURUM17_EC384("testkurum17_ec384@test.gov.tr_328829.pfx", Algorithm.EC_P384);
 
   /** Repo kökü altındaki PFX dizini (Maven user.dir testlerde repo köküdür). */
   private static final String PFX_DIR = "resources/test-certs";
