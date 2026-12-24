@@ -41,7 +41,7 @@ import io.mersel.dss.agent.api.testsupport.PfxLoader;
 import io.mersel.dss.agent.api.testsupport.PfxTestKey;
 
 /**
- * {@link CertificateInspector} davranışını Kamu SM RSA test sertifikasıyla + mock {@link
+ * {@link CertificateInspector} davranışını Kamu SM EC-P384 test sertifikasıyla + mock {@link
  * RevocationChecker} ile doğrular.
  *
  * <p>Geçerlilik kontrolü sertifikanın kendi penceresine göre sabit bir ana yapılır ({@link
@@ -55,7 +55,7 @@ class CertificateInspectorTest {
 
   @Test
   void inspectReturnsActiveForFreshKamuSmCert() throws Exception {
-    PfxTestKey key = PfxTestKey.KURUM01_RSA2048;
+    PfxTestKey key = PfxTestKey.KURUM17_EC384;
     assumeTrue(key.isAvailable(), "Skip — PFX yok: " + key.getAbsolutePath());
 
     PfxLoader.Loaded loaded = PfxLoader.load(key);
@@ -70,7 +70,7 @@ class CertificateInspectorTest {
 
   @Test
   void inspectReturnsExpiredAfterNotAfter() throws Exception {
-    PfxTestKey key = PfxTestKey.KURUM01_RSA2048;
+    PfxTestKey key = PfxTestKey.KURUM17_EC384;
     assumeTrue(key.isAvailable(), "Skip — PFX yok: " + key.getAbsolutePath());
 
     PfxLoader.Loaded loaded = PfxLoader.load(key);
@@ -90,7 +90,7 @@ class CertificateInspectorTest {
 
   @Test
   void inspectWithRevocationDelegatesToChecker() throws Exception {
-    PfxTestKey key = PfxTestKey.KURUM01_RSA2048;
+    PfxTestKey key = PfxTestKey.KURUM17_EC384;
     assumeTrue(key.isAvailable());
 
     PfxLoader.Loaded loaded = PfxLoader.load(key);
@@ -114,7 +114,7 @@ class CertificateInspectorTest {
 
   @Test
   void qualifiedDetectionOnKamuSmCert() throws Exception {
-    PfxTestKey key = PfxTestKey.KURUM01_RSA2048;
+    PfxTestKey key = PfxTestKey.KURUM17_EC384;
     assumeTrue(key.isAvailable());
 
     PfxLoader.Loaded loaded = PfxLoader.load(key);

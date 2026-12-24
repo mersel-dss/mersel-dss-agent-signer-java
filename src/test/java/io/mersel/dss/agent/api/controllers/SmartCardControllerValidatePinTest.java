@@ -120,7 +120,7 @@ class SmartCardControllerValidatePinTest {
 
   @Test
   void pkcs12VirtualCardShortCircuitsValidatorAndReturnsValid() throws Exception {
-    PfxTestKey key = PfxTestKey.KURUM01_RSA2048;
+    PfxTestKey key = PfxTestKey.KURUM17_EC384;
     assumeTrue(key.isAvailable(), "Skip — PFX yok: " + key.getAbsolutePath());
 
     VirtualTokenRegistry registry = new VirtualTokenRegistry();

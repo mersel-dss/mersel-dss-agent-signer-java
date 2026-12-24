@@ -86,7 +86,7 @@ class VirtualTokenPersistenceTest {
 
   @Test
   void pkcs12SurvivesRestartWithEncryptedPassword(@TempDir Path dir) throws Exception {
-    PfxTestKey key = PfxTestKey.KURUM01_RSA2048;
+    PfxTestKey key = PfxTestKey.KURUM17_EC384;
     assumeTrue(key.isAvailable(), "Skip — PFX yok: " + key.getAbsolutePath());
 
     byte[] pfx = Files.readAllBytes(key.getFile().toPath());

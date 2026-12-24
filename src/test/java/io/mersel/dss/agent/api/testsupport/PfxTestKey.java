@@ -40,6 +40,9 @@ import java.util.regex.Pattern;
  * satırlık enum constant ve dosyayı {@code resources/test-certs/} altına koymak yeterli — kod
  * değişikliği gerekmez.
  *
+ * <p>Kamu SM artık RSA test sertifikası yayımlamıyor. RSA yolu {@link #GENERATED_RSA2048} ile
+ * sınanır: PFX repo'da durmaz, {@link GeneratedRsaPfx} test sırasında üretir.
+ *
  * <h3>Naming convention</h3>
  *
  * <pre>
@@ -49,10 +52,10 @@ import java.util.regex.Pattern;
  * <p>Alias her PFX için sabit: {@code "1"}.
  */
 public enum PfxTestKey {
-  KURUM01_RSA2048("testkurum01_rsa2048@test.com.tr_614573.pfx", Algorithm.RSA_2048),
   KURUM02_EC384("testkurum02_ec384@test.com.tr_825095.pfx", Algorithm.EC_P384),
   KURUM03_EC384("testkurum03_ec384@test.com.tr_540425.pfx", Algorithm.EC_P384),
-  KURUM17_EC384("testkurum17_ec384@test.gov.tr_328829.pfx", Algorithm.EC_P384);
+  KURUM17_EC384("testkurum17_ec384@test.gov.tr_328829.pfx", Algorithm.EC_P384),
+  GENERATED_RSA2048(GeneratedRsaPfx.FILE_NAME, Algorithm.RSA_2048);
 
   /** Repo kökü altındaki PFX dizini (Maven user.dir testlerde repo köküdür). */
   private static final String PFX_DIR = "resources/test-certs";
@@ -81,6 +84,9 @@ public enum PfxTestKey {
 
   /** Mutlak dosya yolu. */
   public File getFile() {
+    if (this == GENERATED_RSA2048) {
+      return GeneratedRsaPfx.file();
+    }
     return new File(PFX_DIR, fileName).getAbsoluteFile();
   }
 
