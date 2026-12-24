@@ -85,7 +85,7 @@ class XadesKeyInfoEnrichmentTest {
 
   @Test
   void rsaSigningCert_emitsRsaKeyValueInCounterSignatureKeyInfo() throws Exception {
-    PfxTestKey key = PfxTestKey.KURUM01_RSA2048;
+    PfxTestKey key = PfxTestKey.GENERATED_RSA2048;
     assumeTrue(key.isAvailable(), "Skip — PFX yok: " + key.getAbsolutePath());
 
     Document signedDoc = produceCounterSignedDocument(key);

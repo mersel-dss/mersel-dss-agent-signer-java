@@ -51,7 +51,8 @@ import javax.xml.parsers.DocumentBuilderFactory;
 
 import org.apache.xml.security.Init;
 import org.junit.jupiter.api.BeforeAll;
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
@@ -64,9 +65,9 @@ import io.mersel.dss.agent.api.testsupport.PfxTestKey;
 import io.mersel.dss.agent.api.util.InMemoryMultipartFile;
 
 /**
- * {@link XadesService#signHrWithSession} davranışını Kamu SM RSA-2048 test sertifikasıyla doğrular:
- * önceden imzalanmış bir XAdES belgesinin {@code SignatureValue}'su üzerine sertifika sahibinin
- * counter-signature attığını ve sonucun XML-DSig olarak doğrulanabildiğini kontrol eder.
+ * {@link XadesService#signHrWithSession} davranışını Kamu SM EC-P384 sertifikaları ve RSA-2048 ile
+ * doğrular: önceden imzalanmış bir XAdES belgesinin {@code SignatureValue}'su üzerine sertifika
+ * sahibinin counter-signature attığını ve sonucun XML-DSig olarak doğrulanabildiğini kontrol eder.
  */
 class XadesCounterSignatureTest {
 
@@ -75,9 +76,9 @@ class XadesCounterSignatureTest {
     Init.init();
   }
 
-  @Test
-  void addsAndVerifiesCounterSignature() throws Exception {
-    PfxTestKey key = PfxTestKey.KURUM01_RSA2048;
+  @ParameterizedTest(name = "[{0}] counter-signature eklenir ve doğrulanır")
+  @EnumSource(PfxTestKey.class)
+  void addsAndVerifiesCounterSignature(PfxTestKey key) throws Exception {
     assumeTrue(key.isAvailable(), "Skip — PFX yok: " + key.getAbsolutePath());
 
     PfxLoader.Loaded loaded = PfxLoader.load(key);

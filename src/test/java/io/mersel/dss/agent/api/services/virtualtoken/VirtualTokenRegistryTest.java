@@ -72,7 +72,7 @@ class VirtualTokenRegistryTest {
 
   @Test
   void registersPkcs12WithCorrectPassword() throws Exception {
-    PfxTestKey key = PfxTestKey.KURUM01_RSA2048;
+    PfxTestKey key = PfxTestKey.KURUM17_EC384;
     assumeTrue(key.isAvailable(), "Skip — PFX yok: " + key.getAbsolutePath());
     byte[] pfx = Files.readAllBytes(key.getFile().toPath());
 
@@ -88,7 +88,7 @@ class VirtualTokenRegistryTest {
 
   @Test
   void rejectsPkcs12WithWrongPassword() throws Exception {
-    PfxTestKey key = PfxTestKey.KURUM01_RSA2048;
+    PfxTestKey key = PfxTestKey.KURUM17_EC384;
     assumeTrue(key.isAvailable(), "Skip — PFX yok: " + key.getAbsolutePath());
     byte[] pfx = Files.readAllBytes(key.getFile().toPath());
 
@@ -112,7 +112,7 @@ class VirtualTokenRegistryTest {
 
   @Test
   void removeWipesPasswordAndDropsEntry() throws Exception {
-    PfxTestKey key = PfxTestKey.KURUM01_RSA2048;
+    PfxTestKey key = PfxTestKey.KURUM17_EC384;
     assumeTrue(key.isAvailable(), "Skip — PFX yok: " + key.getAbsolutePath());
     byte[] pfx = Files.readAllBytes(key.getFile().toPath());
 

@@ -185,7 +185,7 @@ class PadesServiceTest {
 
   @Test
   void aliasResolvableByX509Serial() throws Exception {
-    PfxTestKey key = PfxTestKey.KURUM01_RSA2048;
+    PfxTestKey key = PfxTestKey.KURUM17_EC384;
     assumeTrue(key.isAvailable());
 
     PfxLoader.Loaded loaded = PfxLoader.load(key);
@@ -205,7 +205,7 @@ class PadesServiceTest {
    */
   @Test
   void sigAlgSelectionRsa() throws Exception {
-    PfxTestKey key = PfxTestKey.KURUM01_RSA2048;
+    PfxTestKey key = PfxTestKey.GENERATED_RSA2048;
     assumeTrue(key.isAvailable());
 
     PfxLoader.Loaded loaded = PfxLoader.load(key);
